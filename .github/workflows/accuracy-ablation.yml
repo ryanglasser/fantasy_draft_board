@@ -1,0 +1,30 @@
+name: Draft accuracy ablations and ensembles
+on:
+  push:
+    branches: [accuracy-v2]
+    paths: ['accuracy_ablation.py', '.github/workflows/accuracy-ablation.yml', 'research/expert-preseason.csv']
+permissions:
+  contents: read
+concurrency:
+  group: draft-accuracy-ablation
+  cancel-in-progress: true
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: |
+          pip install -r requirements.txt
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+      - run: python accuracy_ablation.py --self-test
+      - run: python accuracy_ablation.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: draft-ablation-report
+          path: research-output/ablation-report.json
+          if-no-files-found: error

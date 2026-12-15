@@ -1,0 +1,10 @@
+# Accuracy ablation experiments
+Research only; main and GitHub Pages remain unchanged.
+
+Nine neural variants isolate advanced opportunity features, team/QB context, individual category outputs, opportunity loss weighting, and starter-weighted training. Direct-control and ablation variants share explicit missing-history handling and the same early stopping objective. Compare all variants to the existing-model champion on identical cohorts. Starter weights are 2x for top 32 QB/TE and 80 RB/WR, determined solely by historical baseline projections. Evaluation starts at 2022 and uses earlier seasons only for training or inner validation; no fabricated pre-NFL seasons.
+
+Pairwise ensembles use the current fold's champion and one candidate, with 0/25/50/75/100% internal blend weights chosen on earlier validation. Median bias correction is evaluated independently on champion and ensemble, with shrinkage selected on validation and applied only to the champion-projected top cohort. Selection criterion combines equal weight on overall six-format MAE and custom full-PPR top-cohort MAE. Final holdout seasons never select their own models, weights or calibration. Report all individual variants and the pre-selected model's results; do not select the best retrospective variant and claim independent validation.
+
+Expert blend is optional and capped at 10% total across sources. In addition to preseason checks, only snapshots dated no later than the corresponding prior-season forecast cutoff are admitted; summer preseason projections are not comparable with December forecasts. No verified date-matched archive is installed. Official FantasyPros API offers preseason and historical endpoints but requires authorized access. CSV format is documented in research/README.md. No external weight is used without at least 20 matched validation players per position.
+
+Run python accuracy_ablation.py --self-test and python accuracy_ablation.py. Download draft-ablation-report from Actions for full results. No production promotion is automatic.
