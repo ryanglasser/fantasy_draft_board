@@ -27,3 +27,6 @@ No fabricated player rankings are bundled. Training must succeed before the site
 
 ## Custom passing and D/ST
 The GRU now predicts standard points, receptions, passing yards and passing touchdowns independently; the UI applies differences from 4 points per passing touchdown and 0.04 per yard. Default custom rules: 6 and 0.10. Validation averages standard and custom scoring errors. D/ST uses all 32 units and a separate 60/40 two-season mean with four league-average pseudo-games per season; points allowed approximate opponent scoreboard points. The fixed scoring is sack 1, interception/recovery/safety/block 2, defensive/ST TD 6, and PA bands 0/1–6/7–13/14–20/21–27/28–34/35+ = 10/7/4/1/0/-1/-4. D/ST is not a neural forecast and is not tuned to individual league rules.
+
+## WR quarterback labels
+Each WR shows the surname of the team's current depth-chart QB1 when available; otherwise the label estimates the starter using recent same-team passing attempts among currently rostered QBs. No reliable candidate is shown as QB TBD. Labels refresh with the daily pipeline and are provisional for next season, not a change to the neural scoring model.

@@ -218,7 +218,14 @@ def roster(h, previous):
         if pid not in hist_ids and len(candidates)==1:
             pid=next(iter(candidates))
         key=pid or "name:"+":".join(name_key(name,pos))
-        result[key]={"id":key,"name":name,"team":club,"position":pos,"status":status,"source":source}
+        order=None
+        if source=="sleeper" and pos=="QB":
+            try:
+                n=float(p.get("depth_chart_order"))
+                if np.isfinite(n) and n>=1 and n.is_integer():order=int(n)
+            except (TypeError,ValueError):pass
+        result[key]={"id":key,"name":name,"team":club,"position":pos,"status":status,"source":source,
+                     "depth_order":order,"last_name":clean(p.get("last_name"))}
     for source,url in [("season_roster",BASE+f"rosters/roster_{previous}.parquet"),("weekly_roster",BASE+f"weekly_rosters/roster_weekly_{previous}.parquet")]:
         try:
             d=pd.read_parquet(io.BytesIO(fetch(url).content))
@@ -235,6 +242,38 @@ def roster(h, previous):
     except Exception as e:print(f"Roster warning sleeper: {e}")
     print("Roster source counts:",counts,"matched to history:",sum(k in hist_ids for k in result))
     if len(result)<100:raise ValueError("Roster feeds unexpectedly small")
+    return result
+
+def quarterback_labels(h, roster_records, previous, cutoff):
+    """Provisional team QB: explicit depth chart first, then recorded passing usage."""
+    recent=h[h.position.eq("QB")&h.season.eq(previous)&h.week.le(cutoff)]
+    all_usage=recent.groupby(["team","player_id"]).attempts.sum().to_dict()
+    short_usage=recent[recent.week.gt(cutoff-8)].groupby(["team","player_id"]).attempts.sum().to_dict()
+    old_usage=h[h.position.eq("QB")&h.season.eq(previous-1)].groupby("player_id").attempts.sum().to_dict()
+    candidates={}
+    for pid,r in roster_records.items():
+        if r["position"]=="QB" and r["team"]:
+            candidates.setdefault(r["team"],[]).append(r)
+    result={}
+    for club,rows in candidates.items():
+        def usage(r):
+            k=(club,r["id"])
+            return (short_usage.get(k,0),all_usage.get(k,0),old_usage.get(r["id"],0))
+        starters=[r for r in rows if r.get("depth_order")==1]
+        if starters:
+            chosen=max(starters,key=usage)
+            source="Current roster depth chart"
+        else:
+            # Do not assert a starter when there is no meaningful same-team evidence.
+            observed=[r for r in rows if all_usage.get((club,r["id"]),0)>0]
+            if not observed:continue
+            chosen=max(observed,key=usage)
+            source="Estimated from recent team passing attempts"
+        name=chosen["name"]
+        parts=name.split()
+        if len(parts)>1 and parts[-1].rstrip(".").upper() in {"JR","SR","II","III","IV","V"}:parts.pop()
+        surname=chosen.get("last_name") or (parts[-1] if parts else name)
+        result[club]={"name":name,"last_name":surname,"source":source}
     return result
 
 def weekly_schedule(g,year,club,rate):
@@ -323,7 +362,10 @@ def run(year):
     net,sc,_=fit(s,x,y,np.arange(len(y)),epochs=epochs)
     snap=snapshot(h,year,cutoff,g)
     players=[]; unranked=[]
-    for pid,r in roster(h,previous).items():
+    roster_records=roster(h,previous)
+    team_qbs=quarterback_labels(h,roster_records,previous,cutoff)
+    print(f"Provisional quarterback labels for {len(team_qbs)} teams")
+    for pid,r in roster_records.items():
         if pid not in snap:
             unranked.append(r);continue
         seq,ctx,base,oldpos=snap[pid]
@@ -346,7 +388,7 @@ def run(year):
     data={"schema":2,"season":year,"updated":NOW.isoformat(),"prior_cutoff_week":cutoff,
           "prior_season":previous,"games":17,"validation_season":val_year,
           "test_season":test_year,"epochs":epochs,"metrics":metrics,
-          "players":players,"unranked":unranked,
+          "players":players,"unranked":unranked,"team_qbs":team_qbs,
           "schedule_available":any(v["weekly"] is not None for v in players),
           "sources":["nflverse historical regular-season stats and schedule","nflverse season and weekly rosters; Sleeper roster","nflverse weekly team stats for D/ST"]}
     SITE.mkdir(exist_ok=True)
@@ -373,7 +415,18 @@ def self_test():
     assert list(allowed_points(np.array([0,6,13,20,27,34,35])))==[10,7,4,1,0,-1,-4]
     v=np.array([[15.,2.,250.,2.]])
     assert abs(float(scores(v)[0,2]+.06*v[0,2]+2*v[0,3])-36)<1e-6
-    print("Synthetic model, scoring and schedule smoke tests passed")
+    qb_history=pd.DataFrame({"position":["QB"]*4,"season":[2026,2026,2026,2025],
+        "week":[13,13,13,18],"team":["CIN","CIN","KC","CIN"],
+        "player_id":["burrow","backup","former","burrow"],"attempts":[20,35,40,500]})
+    qb_roster={"burrow":{"id":"burrow","name":"Joe Burrow","team":"CIN","position":"QB","depth_order":1},
+        "backup":{"id":"backup","name":"Backup QB","team":"CIN","position":"QB","depth_order":2},
+        "former":{"id":"former","name":"Former QB","team":"BUF","position":"QB","depth_order":None},
+        "rookie":{"id":"rookie","name":"New QB","team":"KC","position":"QB","depth_order":None}}
+    labels=quarterback_labels(qb_history,qb_roster,2026,13)
+    assert labels["CIN"]["last_name"]=="Burrow" and "KC" not in labels and "BUF" not in labels
+    qb_roster["burrow"]["depth_order"]=None
+    assert quarterback_labels(qb_history,qb_roster,2026,13)["CIN"]["name"]=="Backup QB"
+    print("Synthetic model, scoring, schedule and QB-label smoke tests passed")
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
