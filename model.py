@@ -191,57 +191,122 @@ def fit(s,x,y,train,valid=None,epochs=100):
         net.load_state_dict(state)
     return net,sc,chosen if valid is not None else epochs
 
-def roster(h, previous):
+def roster_clean(v):
+    return "" if v is None or pd.isna(v) else str(v).strip()
+
+def roster_name_key(name, strip_suffix=False):
     import re, unicodedata
-    def clean(v):
-        return "" if v is None or pd.isna(v) else str(v).strip()
-    def name_key(name,pos):
-        n=unicodedata.normalize("NFKD",name).encode("ascii","ignore").decode().lower()
-        return (re.sub(r"[^a-z0-9]","",n),pos)
-    history=h[h.season.ge(previous-1)].sort_values(["season","week"]).drop_duplicates("player_id",keep="last")
-    hist_ids=set(history.player_id.astype(str))
-    names={}
-    for p in history.itertuples():
-        if clean(p.display_name):
-            names.setdefault(name_key(clean(p.display_name),p.position),set()).add(str(p.player_id))
+    n=unicodedata.normalize("NFKD",str(name)).encode("ascii","ignore").decode().lower()
+    if strip_suffix:
+        n=re.sub(r"\s*,?\s+(?:jr\.?|sr\.?|ii|iii|iv|v)\s*$","",n)
+    return re.sub(r"[^a-z0-9]","",n)
+
+def roster_identity(h, previous):
+    # Use all known name variants for each ID, not just the last observed name.
+    # Team changes do not affect identity; suffix aliases are only used when unique.
+    hist=h[h.season.ge(previous-1)]
+    exact={}; aliases={}
+    for p in hist[["player_id","position","display_name"]].drop_duplicates().itertuples():
+        name=roster_clean(p.display_name)
+        if name:
+            exact.setdefault((roster_name_key(name),p.position),set()).add(str(p.player_id))
+            aliases.setdefault((roster_name_key(name,True),p.position),set()).add(str(p.player_id))
+    return set(hist.player_id.astype(str)),exact,aliases
+
+def resolve_roster_id(p,name,pos,identity,crosswalk):
+    ids,exact,aliases=identity
+    clean=roster_clean
+    # Known NFL IDs take precedence over names and source-specific IDs.
+    supplied=[clean(p.get(k)) for k in ("gsis_id","player_id","nfl_id")]
+    direct={i for i in supplied if i in ids}
+    if len(direct)==1:return next(iter(direct)),"NFL ID"
+    if len(direct)>1:return supplied[0],"Conflicting NFL IDs"
+    links=set()
+    for field in ("sleeper_id","espn_id","pfr_id","sportradar_id","yahoo_id"):
+        v=clean(p.get(field))
+        if v:
+            links.update(crosswalk.get((field,v),set()))
+    links &= ids
+    if len(links)==1:return next(iter(links)),"Cross-source ID"
+    if len(links)>1:return supplied[0],"Conflicting cross-source IDs"
+    for index,key,label in [(exact,roster_name_key(name),"Exact name"),(aliases,roster_name_key(name,True),"Unique suffix-normalized name")]:
+        candidates=index.get((key,pos),set())
+        if len(candidates)==1:return next(iter(candidates)),label
+        if len(candidates)>1:return supplied[0],"Ambiguous name"
+    return supplied[0] or next((i for i in supplied if i.startswith("00-")),""),"No recent history match"
+
+def roster(h, previous):
+    clean=roster_clean
+    identity=roster_identity(h,previous)
+    hist_ids=identity[0]
+    crosswalk={}
     result={}; counts={}; inactive={"RET","CUT","UFA","FA","RETIRED","RELEASED","FREE AGENT","WAV","WA","TRD"}
-    def add(p,source):
-        pos=clean(p.get("position"))
-        if pos not in POS: return
-        club=team(clean(p.get("team")))
-        status=clean(p.get("injury_status")) or clean(p.get("status"))
-        if not club or status.upper() in inactive: return
-        name=clean(p.get("full_name")) or clean(p.get("display_name")) or " ".join(filter(None,[clean(p.get("first_name")),clean(p.get("last_name"))]))
-        if not name:return
-        pid=clean(p.get("gsis_id"))
-        candidates=names.get(name_key(name,pos),set())
-        if pid not in hist_ids and len(candidates)==1:
-            pid=next(iter(candidates))
-        key=pid or "name:"+":".join(name_key(name,pos))
-        order=None
-        if source=="sleeper" and pos=="QB":
-            try:
-                n=float(p.get("depth_chart_order"))
-                if np.isfinite(n) and n>=1 and n.is_integer():order=int(n)
-            except (TypeError,ValueError):pass
-        result[key]={"id":key,"name":name,"team":club,"position":pos,"status":status,"source":source,
-                     "depth_order":order,"last_name":clean(p.get("last_name"))}
+    feeds=[]
     for source,url in [("season_roster",BASE+f"rosters/roster_{previous}.parquet"),("weekly_roster",BASE+f"weekly_rosters/roster_weekly_{previous}.parquet")]:
         try:
             d=pd.read_parquet(io.BytesIO(fetch(url).content))
             if source=="weekly_roster" and "week" in d:
                 if "game_type" in d and d.game_type.eq("REG").any():d=d[d.game_type.eq("REG")]
                 d=d[d.week.eq(d.week.max())]
-            for p in d.to_dict("records"):add(p,source)
-            counts[source]=len(result)
+            feeds.append((source,d.to_dict("records")))
         except Exception as e:print(f"Roster warning {source}: {e}")
     try:
-        for p in fetch("https://api.sleeper.app/v1/players/nfl").json().values():
-            if p.get("active") is not False:add(p,"sleeper")
-        counts["sleeper"]=len(result)
+        d=pd.read_parquet(io.BytesIO(fetch(BASE+"players/players.parquet").content))
+        cross_records=d.to_dict("records")
+    except Exception as e:
+        print(f"Player crosswalk warning: {e}");cross_records=[]
+    # Crosswalk source-specific identifiers using official player data plus roster records.
+    # No crosswalk is trusted when an ID is linked to multiple recent-history players.
+    for p in cross_records+[p for _,rows in feeds for p in rows]:
+        pid=clean(p.get("gsis_id"))
+        if pid not in hist_ids:continue
+        for field in ("sleeper_id","espn_id","pfr_id","sportradar_id","yahoo_id"):
+            v=clean(p.get(field))
+            if v:crosswalk.setdefault((field,v),set()).add(pid)
+    try:
+        sleeper=[]
+        for sid,p in fetch("https://api.sleeper.app/v1/players/nfl").json().items():
+            if p.get("active") is not False:sleeper.append(dict(p,sleeper_id=sid))
+        feeds.append(("sleeper",sleeper))
     except Exception as e:print(f"Roster warning sleeper: {e}")
+    for source,rows in feeds:
+        for p in rows:
+            pos=clean(p.get("position"))
+            if pos not in POS:continue
+            club=team(clean(p.get("team")))
+            status=clean(p.get("injury_status")) or clean(p.get("status"))
+            if not club or status.upper() in inactive:continue
+            name=clean(p.get("full_name")) or clean(p.get("display_name")) or " ".join(filter(None,[clean(p.get("first_name")),clean(p.get("last_name"))]))
+            if not name:continue
+            pid,match=resolve_roster_id(p,name,pos,identity,crosswalk)
+            key=pid or "name:"+roster_name_key(name)+":"+pos
+            order=None
+            if source=="sleeper" and pos=="QB":
+                try:
+                    n=float(p.get("depth_chart_order"))
+                    if np.isfinite(n) and n>=1 and n.is_integer():order=int(n)
+                except (TypeError,ValueError):pass
+            result[key]={"id":key,"name":name,"team":club,"position":pos,"status":status,"source":source,
+                         "depth_order":order,"last_name":clean(p.get("last_name")),"history_match":match}
+        counts[source]=len(result)
+    # Remove duplicate *unmatched* roster entries only if a single ranked identity has
+    # the same suffix-normalized full name and position. Keep ambiguous records visible.
+    matched={}
+    for key,p in result.items():
+        if key in hist_ids:matched.setdefault((roster_name_key(p["name"],True),p["position"]),set()).add(key)
+    for key,p in list(result.items()):
+        if key not in hist_ids and p["history_match"]=="No recent history match":
+            candidates=matched.get((roster_name_key(p["name"],True),p["position"]),set())
+            if len(candidates)==1:
+                canonical=next(iter(candidates))
+                print("Removed duplicate unmatched roster entry:",p["name"],key,"->",canonical)
+                del result[key]
     print("Roster source counts:",counts,"matched to history:",sum(k in hist_ids for k in result))
     if len(result)<100:raise ValueError("Roster feeds unexpectedly small")
+    # Coverage audit for the user-reported player; no hard-coded forecast or rank.
+    for pid,p in result.items():
+        if roster_name_key(p["name"],True)=="travisetienne":
+            print("Etienne roster audit:",json.dumps(p), "recent_history_rows",int((h.player_id.eq(pid)&h.season.ge(previous-1)).sum()))
     return result
 
 def quarterback_labels(h, roster_records, previous, cutoff):
@@ -367,10 +432,10 @@ def run(year):
     print(f"Provisional quarterback labels for {len(team_qbs)} teams")
     for pid,r in roster_records.items():
         if pid not in snap:
-            unranked.append(r);continue
+            unranked.append(dict(r,unranked_reason="No matching game statistics in the two-season forecast window"));continue
         seq,ctx,base,oldpos=snap[pid]
         if oldpos!=r["position"]:
-            unranked.append(r);continue
+            unranked.append(dict(r,unranked_reason="Position differs from historical statistics: "+oldpos));continue
         method=choices[r["position"]]
         rate=predict(net,sc,seq[None],ctx[None])[0] if method=="GRU" else base
         if oldpos!="QB" and base[2]==0 and base[3]==0:
@@ -426,6 +491,16 @@ def self_test():
     assert labels["CIN"]["last_name"]=="Burrow" and "KC" not in labels and "BUF" not in labels
     qb_roster["burrow"]["depth_order"]=None
     assert quarterback_labels(qb_history,qb_roster,2026,13)["CIN"]["name"]=="Backup QB"
+    identity_history=pd.DataFrame({"player_id":["00-test1","00-test1","00-test2","00-test3"],
+        "position":["RB"]*4,"display_name":["Travis Etienne","Travis Etienne Jr.","Other Player Jr.","Other Player Sr."],
+        "season":[2025,2026,2026,2026]})
+    ids=roster_identity(identity_history,2026)
+    assert resolve_roster_id({},"Travis Etienne Jr","RB",ids,{})[0]=="00-test1"
+    assert resolve_roster_id({},"Travis Etienne Sr.","RB",ids,{})[0]=="00-test1"
+    assert resolve_roster_id({},"Other Player","RB",ids,{})[0]==""
+    assert resolve_roster_id({"sleeper_id":"123"},"Different Name","RB",ids,{("sleeper_id","123"):{"00-test1"}})[0]=="00-test1"
+    assert resolve_roster_id({"gsis_id":"00-test2"},"Travis Etienne","RB",ids,{})[0]=="00-test2"
+    print("Roster ID, name suffix, collision and crosswalk tests passed")
     print("Synthetic model, scoring, schedule and QB-label smoke tests passed")
 
 if __name__=="__main__":

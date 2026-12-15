@@ -112,6 +112,18 @@ def run(year):
         "reference_metrics":REFERENCE,"coverage":coverage,
         "note":"Reference results are historical out-of-sample averages for the selection policy; latest validation chooses today's models. TE/DST retain the original pipeline."}
     data["sources"].append("nflverse advanced player and historical team usage statistics")
+    # Audit actual final draft-board rank using all six scoring formats.
+    for p in data["players"]:
+        if m.roster_name_key(p["name"],True)=="travisetienne":
+            for reception in (0,1,2):
+                for custom in (False,True):
+                    def score(q):
+                        return q["per_game"][reception]+(.06*q.get("passing_yards",0)+2*q.get("passing_tds",0) if custom else 0)
+                    group=sorted((q for q in data["players"] if q["position"]==p["position"]),key=lambda q:(-score(q),q["name"]))
+                    rank=next(i+1 for i,q in enumerate(group) if q["id"]==p["id"])
+                    print("Etienne final audit:",p["name"],p["team"],"reception_format",reception,"custom_passing",custom,"rank",rank,"PPG",round(score(p),3),flush=True)
+    for p in data["unranked"]:
+        if m.roster_name_key(p["name"],True)=="travisetienne":print("Etienne still unranked:",json.dumps(p),flush=True)
     data["updated"]=m.NOW.isoformat()
     tmp=file.with_suffix(".tmp");tmp.write_text(json.dumps(data,allow_nan=False,separators=(",",":")))
     tmp.replace(file)
