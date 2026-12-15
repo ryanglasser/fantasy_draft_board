@@ -5,7 +5,7 @@ on:
     - cron: '43 12 * * *'
   push:
     branches: [main]
-    paths: ['model.py', 'hybrid.py', 'accuracy_research.py', 'accuracy_ablation.py', 'site/**', 'requirements.txt', '.github/workflows/deploy.yml']
+    paths: ['model.py', 'hybrid.py', 'accuracy_research.py', 'accuracy_ablation.py', 'site/**', 'test_value.js', 'requirements.txt', '.github/workflows/deploy.yml']
 permissions:
   contents: read
   pages: write
@@ -26,6 +26,7 @@ jobs:
       - run: |
           pip install -r requirements.txt
           pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+      - run: node test_value.js
       - run: python hybrid.py --self-test
       - run: python hybrid.py
       - uses: actions/upload-artifact@v4
