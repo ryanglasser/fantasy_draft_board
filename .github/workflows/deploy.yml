@@ -1,0 +1,45 @@
+name: Draft Board — Train and deploy
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '43 12 * * *'
+  push:
+    branches: [main]
+    paths: ['model.py', 'site/**', 'requirements.txt', '.github/workflows/deploy.yml']
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: draft-board-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: |
+          pip install -r requirements.txt
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+      - run: python model.py --self-test
+      - run: python model.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: draft-board-preview
+          path: site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/deploy-pages@v4
