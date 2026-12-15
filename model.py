@@ -20,7 +20,8 @@ STATS = ["targets","carries","receptions","receiving_yards","rushing_yards",
 EXTRA = ["target_share","carry_share","pass_share","yards_per_target","yards_per_carry"]
 FEATS = STATS + EXTRA
 SCORING = np.array([0., .5, 1.], dtype=np.float32)
-SCALE = np.array([20., 8.], dtype=np.float32)
+TARGETS = ["fantasy_points","receptions","passing_yards","passing_tds"]
+SCALE = np.array([20., 8., 250., 2.], dtype=np.float32)
 NOW = datetime.now(timezone.utc)
 SESSION = requests.Session()
 SESSION.mount("https://", HTTPAdapter(max_retries=Retry(total=3,backoff_factor=1,
@@ -100,8 +101,8 @@ def snapshot(h, year, cutoff, g):
         seq[-len(recent):,:-1]=recent
         seq[-len(recent):,-1]=1
         pos = a.position.iloc[-1]
-        pp = p[["fantasy_points","receptions"]].sum().to_numpy()/pden
-        op = o[["fantasy_points","receptions"]].sum().to_numpy()/oden
+        pp = p[TARGETS].sum().to_numpy()/pden
+        op = o[TARGETS].sum().to_numpy()/oden
         # Context explicitly includes opportunity, usage trends, availability and position.
         context = np.r_[p[FEATS].sum().to_numpy()/pden,
                        o[FEATS].sum().to_numpy()/oden,
@@ -118,11 +119,11 @@ def dataset(h,g,years,cutoff):
     for year in years:
         old_cut = min(cutoff,18 if year-1>=2021 else 17)
         snap = snapshot(h,year,old_cut,g)
-        actual = h[h.season.eq(year)].groupby("player_id")[["fantasy_points","receptions"]].sum()
+        actual = h[h.season.eq(year)].groupby("player_id")[TARGETS].sum()
         denom = 17 if year>=2021 else 16
         # Keep players who stop appearing: missing target-season stats are zero.
         for pid,(seq,ctx,base,pos) in snap.items():
-            target = actual.loc[pid].to_numpy()/denom if pid in actual.index else np.zeros(2)
+            target = actual.loc[pid].to_numpy()/denom if pid in actual.index else np.zeros(len(TARGETS))
             s.append(seq);x.append(ctx);b.append(base);y.append(target);p.append(pos);t.append(year)
     return tuple(np.asarray(v) for v in (s,x,b,y,p,t))
 
@@ -132,7 +133,7 @@ class DraftGRU(nn.Module):
         self.encoder = nn.GRU(len(FEATS)+1,32,batch_first=True)
         self.head = nn.Sequential(nn.Linear(32+ncontext,128),nn.LayerNorm(128),nn.ReLU(),
                                   nn.Dropout(.20),nn.Linear(128,64),nn.ReLU(),
-                                  nn.Dropout(.15),nn.Linear(64,32),nn.ReLU(),nn.Linear(32,2),
+                                  nn.Dropout(.15),nn.Linear(64,32),nn.ReLU(),nn.Linear(32,len(TARGETS)),
                                   nn.Softplus())
     def forward(self,s,x):
         return self.head(torch.cat([self.encoder(s)[1][-1],x],dim=1))
@@ -151,7 +152,9 @@ def scores(v):
     return v[:,0,None]+v[:,1,None]*SCORING
 
 def metric(y,pred):
-    return float(np.abs(scores(y)-scores(pred)).mean())
+    standard = np.abs(scores(y)-scores(pred)).mean()
+    custom = np.abs((scores(y)+(.06*y[:,2]+2*y[:,3])[:,None])-(scores(pred)+(.06*pred[:,2]+2*pred[:,3])[:,None])).mean()
+    return float((standard+custom)/2)
 
 def predict(net,sc,s,x):
     net.eval()
@@ -243,6 +246,50 @@ def weekly_schedule(g,year,club,rate):
     return [{"week":w,"opponent":lookup.get(w,"BYE"),"points":rate if w in lookup else [0.,0.,0.]}
             for w in range(1,19)]
 
+DEF_FIELDS = ["def_sacks","def_interceptions","fumble_recovery_opp","def_tds",
+              "special_teams_tds","def_safeties","def_punt_blocks","def_fg_blocks","def_pat_blocks"]
+CLUBS = dict(zip("ARI ATL BAL BUF CAR CHI CIN CLE DAL DEN DET GB HOU IND JAX KC LAC LAR LV MIA MIN NE NO NYG NYJ PHI PIT SEA SF TB TEN WAS".split(),
+    ["Arizona Cardinals","Atlanta Falcons","Baltimore Ravens","Buffalo Bills","Carolina Panthers","Chicago Bears","Cincinnati Bengals","Cleveland Browns","Dallas Cowboys","Denver Broncos","Detroit Lions","Green Bay Packers","Houston Texans","Indianapolis Colts","Jacksonville Jaguars","Kansas City Chiefs","Los Angeles Chargers","Los Angeles Rams","Las Vegas Raiders","Miami Dolphins","Minnesota Vikings","New England Patriots","New Orleans Saints","New York Giants","New York Jets","Philadelphia Eagles","Pittsburgh Steelers","Seattle Seahawks","San Francisco 49ers","Tampa Bay Buccaneers","Tennessee Titans","Washington Commanders"]))
+
+def allowed_points(pa):
+    return np.select([pa==0,pa<=6,pa<=13,pa<=20,pa<=27,pa<=34],[10,7,4,1,0,-1],default=-4)
+
+def defense_history(g,season,cutoff):
+    d=pd.read_parquet(io.BytesIO(fetch(BASE+f"stats_team/stats_team_week_{season}.parquet").content))
+    needed=set(["season","week","team","season_type"]+DEF_FIELDS)
+    if missing:=needed-set(d.columns):raise ValueError(f"Missing D/ST fields: {missing}")
+    d=d[d.season_type.eq("REG")&d.week.le(cutoff)].copy()
+    d["team"]=d.team.map(team)
+    d[DEF_FIELDS]=d[DEF_FIELDS].fillna(0)
+    q=g[g.season.eq(season)&g.week.le(cutoff)&g.finished]
+    a=q[["season","week","home_team","away_team","away_score"]].rename(columns={"home_team":"team","away_team":"opponent","away_score":"allowed"})
+    b=q[["season","week","away_team","home_team","home_score"]].rename(columns={"away_team":"team","home_team":"opponent","home_score":"allowed"})
+    base=pd.concat([a,b],ignore_index=True)
+    d=base.merge(d[["season","week","team"]+DEF_FIELDS],on=["season","week","team"],how="left",validate="one_to_one")
+    if d[DEF_FIELDS].isna().any().any():raise ValueError(f"Incomplete team statistics for {season}")
+    # Scoreboard points are a documented approximation of fantasy points allowed.
+    d["points"]=d.def_sacks+2*(d.def_interceptions+d.fumble_recovery_opp+d.def_safeties+
+                 d.def_punt_blocks+d.def_fg_blocks+d.def_pat_blocks)+6*(d.def_tds+d.special_teams_tds)+allowed_points(d.allowed.to_numpy())
+    return d
+
+def defenses(g,year,cutoff):
+    recent=defense_history(g,year-1,cutoff)
+    old=defense_history(g,year-2,18)
+    if set(recent.team)!=set(CLUBS) or set(old.team)!=set(CLUBS):raise ValueError("Expected all 32 NFL teams")
+    league=float(pd.concat([recent,old]).points.mean())
+    # Regress to league mean with four pseudo-games to reduce noisy turnover/TD effects.
+    def rate(d,club):
+        v=d.loc[d.team.eq(club),"points"]
+        return (v.sum()+4*league)/(len(v)+4)
+    result=[]
+    for club,name in CLUBS.items():
+        r=round(float(.6*rate(recent,club)+.4*rate(old,club)),3)
+        result.append(dict(id="DST:"+club,name=name,team=club,position="DST",status="",
+                           model="Two-season regressed D/ST average",per_game=[r]*3,total=[round(r*17,3)]*3,
+                           passing_yards=0.,passing_tds=0.,weekly=weekly_schedule(g,year,club,[r]*3)))
+    print("Ranked all 32 D/ST units")
+    return result
+
 def run(year):
     g=schedule()
     previous=year-1
@@ -284,20 +331,24 @@ def run(year):
             unranked.append(r);continue
         method=choices[r["position"]]
         rate=predict(net,sc,seq[None],ctx[None])[0] if method=="GRU" else base
+        if oldpos!="QB" and base[2]==0 and base[3]==0:
+            rate=rate.copy();rate[2:]=0
         points=np.maximum(0,scores(rate[None])[0])
         # Quantize only at display precision; maintain weekly / season consistency.
         per_game=[round(float(v),3) for v in points]
         total=[round(float(v)*17,3) for v in per_game]
         weekly=weekly_schedule(g,year,r["team"],per_game)
         players.append(dict(r,model=method,per_game=per_game,total=total,weekly=weekly,
+                            passing_yards=round(float(rate[2]),4),passing_tds=round(float(rate[3]),4),
                             history_games=int(seq[:,-1].sum())))
     if len(players)<100: raise ValueError(f"Too few rostered players matched to historical data: {len(players)} ranked, {len(unranked)} unranked")
-    data={"schema":1,"season":year,"updated":NOW.isoformat(),"prior_cutoff_week":cutoff,
+    players.extend(defenses(g,year,cutoff))
+    data={"schema":2,"season":year,"updated":NOW.isoformat(),"prior_cutoff_week":cutoff,
           "prior_season":previous,"games":17,"validation_season":val_year,
           "test_season":test_year,"epochs":epochs,"metrics":metrics,
           "players":players,"unranked":unranked,
           "schedule_available":any(v["weekly"] is not None for v in players),
-          "sources":["nflverse historical regular-season stats and schedule","nflverse season and weekly rosters; Sleeper roster"]}
+          "sources":["nflverse historical regular-season stats and schedule","nflverse season and weekly rosters; Sleeper roster","nflverse weekly team stats for D/ST"]}
     SITE.mkdir(exist_ok=True)
     tmp=SITE/"projections.tmp"
     tmp.write_text(json.dumps(data,allow_nan=False,separators=(",",":")),encoding="utf-8")
@@ -308,10 +359,10 @@ def run(year):
 def self_test():
     rng=np.random.default_rng(42)
     s=rng.random((32,8,len(FEATS)+1)).astype("float32");s[:,:,-1]=1
-    x=rng.random((32,80)).astype("float32"); y=rng.random((32,2)).astype("float32")*10
+    x=rng.random((32,80)).astype("float32"); y=rng.random((32,4)).astype("float32")*10
     net,sc,ep=fit(s,x,y,np.arange(24),np.arange(24,32),epochs=2)
     v=predict(net,sc,s,x)
-    assert v.shape==(32,2) and np.isfinite(v).all() and (v>=0).all()
+    assert v.shape==(32,4) and np.isfinite(v).all() and (v>=0).all()
     a=scores(v)
     assert (a[:,0]<=a[:,1]).all() and (a[:,1]<=a[:,2]).all()
     g=pd.DataFrame({"season":[2027]*17,"home_team":["KC"]*17,"away_team":["BUF"]*17,
@@ -319,6 +370,9 @@ def self_test():
     q=weekly_schedule(g,2027,"KC",[10.,12.,14.])
     assert q[7]["opponent"]=="BYE" and sum(r["points"][1] for r in q)==204.
     assert weekly_schedule(g,2028,"KC",[1.,2.,3.]) is None
+    assert list(allowed_points(np.array([0,6,13,20,27,34,35])))==[10,7,4,1,0,-1,-4]
+    v=np.array([[15.,2.,250.,2.]])
+    assert abs(float(scores(v)[0,2]+.06*v[0,2]+2*v[0,3])-36)<1e-6
     print("Synthetic model, scoring and schedule smoke tests passed")
 
 if __name__=="__main__":
