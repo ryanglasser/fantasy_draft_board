@@ -1,7 +1,13 @@
 """Preseason / next-season expected fantasy scoring. No expert rankings used."""
+# READING GUIDE: This module is the original forecasting pipeline. Start with run(), then read
+# snapshot(), DraftGRU, fit(), and predict(). The neural network predicts next-season averages;
+# it does not decide which player to draft. That decision is made by JavaScript in the website.
+# Standard-library modules handle files, command-line arguments and data serialization.
 import argparse, io, json, os, copy
 from datetime import datetime, timezone
 from pathlib import Path
+# NumPy stores numerical arrays, pandas organizes tabular NFL data, requests downloads data,
+# and PyTorch provides neural network layers, automatic differentiation and optimizers.
 import numpy as np
 import pandas as pd
 import requests
@@ -10,48 +16,71 @@ from torch import nn
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+# Resolve paths relative to this source file rather than the current working directory.
+# This helps the same program run on a local computer or an automated GitHub runner.
 ROOT = Path(__file__).resolve().parent
 SITE = ROOT / "site"
 BASE = "https://github.com/nflverse/nflverse-data/releases/download/"
 POS = ["QB","RB","WR","TE"]
+# Feature lists specify the exact input columns and their ordering. Changing the ordering
+# would change the meaning of the numbers supplied to the trained model.
 STATS = ["targets","carries","receptions","receiving_yards","rushing_yards",
          "receiving_tds","rushing_tds","attempts","completions","passing_yards",
          "passing_tds","interceptions","fantasy_points","fantasy_points_ppr"]
 EXTRA = ["target_share","carry_share","pass_share","yards_per_target","yards_per_carry"]
 FEATS = STATS + EXTRA
+# These three reception multipliers represent standard, half-PPR and full-PPR formats.
 SCORING = np.array([0., .5, 1.], dtype=np.float32)
+# The model predicts four numerical components. Separating passing statistics makes it
+# possible to change fantasy scoring rules later without training another network.
 TARGETS = ["fantasy_points","receptions","passing_yards","passing_tds"]
+# Scale outputs into roughly comparable numerical ranges for learning. For example, a
+# 250-yard passing output is much larger numerically than a two-touchdown output.
 SCALE = np.array([20., 8., 250., 2.], dtype=np.float32)
 NOW = datetime.now(timezone.utc)
+# Reuse an HTTP session and retry temporary network failures when downloading NFL data.
 SESSION = requests.Session()
 SESSION.mount("https://", HTTPAdapter(max_retries=Retry(total=3,backoff_factor=1,
               status_forcelist=[429,500,502,503,504])))
+# Limit the number of CPU computation threads; these small models do not require a GPU.
 torch.set_num_threads(2)
 
+# DATA ACQUISITION: A helper function centralizes HTTP timeouts and error handling.
+# raise_for_status() stops processing if the server returns an unsuccessful HTTP response.
 def fetch(url):
     r = SESSION.get(url, timeout=(15,120))
     r.raise_for_status()
     return r
 
+# Normalize alternative team abbreviations so joins and comparisons use consistent labels.
 def team(t):
     return {"JAC":"JAX","WSH":"WAS","LA":"LAR","OAK":"LV","SD":"LAC","STL":"LAR"}.get(t,t)
 
+# Read one season of weekly statistics. Parquet is a compact column-oriented file format.
+# The downloaded bytes are read directly rather than saving an intermediate file.
 def stats(year):
     d = pd.read_parquet(io.BytesIO(fetch(BASE+f"stats_player/stats_player_week_{year}.parquet").content))
     if "interceptions" not in d and "passing_interceptions" in d:
         d = d.rename(columns={"passing_interceptions":"interceptions"})
+    # Check the expected schema before proceeding. A missing column should not silently
+    # be interpreted as a player's lack of production.
     required = set(STATS+["player_id","position","season","week","season_type","team","game_id"])
     if missing := required-set(d.columns):
         raise ValueError(f"Missing stats columns: {missing}")
+    # Keep regular-season observations for the four modeled offensive positions.
+    # Each remaining row represents a player's statistics in a particular NFL week.
     d = d[d.position.isin(POS)&d.season_type.eq("REG")].dropna(subset=["player_id","game_id","team"]).copy()
     d[STATS] = d[STATS].fillna(0)
     d["team"] = d.team.map(team)
+    # A duplicate player-week would incorrectly count a game twice, so reject it.
     if d.duplicated(["player_id","season","week"]).any():
         raise ValueError("Duplicate player-week records")
     d["display_name"] = d.get("player_display_name",d.get("player_name",""))
     d["player_id"] = d.player_id.astype(str)
     return d[["player_id","position","season","week","team","game_id","display_name"]+STATS]
 
+# The schedule supplies actual game IDs and completed-game status. It is also used
+# for determining the denominator of per-scheduled-game fantasy projections.
 def schedule():
     g = pd.read_csv(io.BytesIO(fetch(BASE+"schedules/games.csv").content))
     g = g[g.game_type.eq("REG")].copy()
@@ -60,6 +89,8 @@ def schedule():
     g["finished"] = g.home_score.notna()&g.away_score.notna()
     return g
 
+# Only count consecutive weeks in which all listed games have finished. This avoids
+# training or forecasting from a partially completed week as though it were complete.
 def complete_week(g, year):
     q = g[g.season.eq(year)]
     n = 0
@@ -68,6 +99,8 @@ def complete_week(g, year):
         n=int(w)
     return n
 
+# The regular season expanded from 16 games to 17 games in 2021, with corresponding
+# changes in the number of scheduled weeks (including byes).
 def full_season(g, year):
     return complete_week(g,year) >= (18 if year>=2021 else 17)
 
@@ -75,6 +108,8 @@ def avg_team_games(g, year, cutoff):
     # Two team appearances per completed game, across the 32 clubs.
     return max(1., len(g[g.season.eq(year)&g.week.le(cutoff)&g.finished])*2/32)
 
+# FEATURE ENGINEERING: Derive information from raw measurements. Grouping by season,
+# week and team gives each player's team's total usage for that game.
 def enrich(d):
     d = d.copy()
     totals = d.groupby(["season","week","team"])[["targets","carries","attempts"]].transform("sum")
@@ -82,9 +117,15 @@ def enrich(d):
         ("target_share",d.targets,totals.targets),("carry_share",d.carries,totals.carries),
         ("pass_share",d.attempts,totals.attempts),("yards_per_target",d.receiving_yards,d.targets),
         ("yards_per_carry",d.rushing_yards,d.carries)]:
+        # Safe element-wise division: when the denominator is zero, keep the output zero.
+        # For example, a player with no targets has no observed yards-per-target ratio.
         d[col] = np.divide(numerator,denominator,out=np.zeros(len(d)),where=denominator.to_numpy()>0)
     return d.sort_values(["player_id","season","week"])
 
+# SUPERVISED LEARNING INPUTS: To predict season Y, use observations from Y-1 up to
+# the chosen cutoff and from Y-2. Never use season Y statistics as input here.
+# The returned dictionary maps each historical player ID to sequence, context,
+# baseline prediction and position.
 def snapshot(h, year, cutoff, g):
     """Only games known before target season; include older history after injury."""
     prev = year-1
@@ -96,104 +137,169 @@ def snapshot(h, year, cutoff, g):
         a = a.sort_values(["season","week"])
         p = a[a.season.eq(prev)]
         o = a[a.season.eq(prev-1)]
+        # The GRU sees the most recent eight recorded games in chronological order.
+        # A short history is left-padded; the additional feature channel marks real rows.
+        # The mask is an input feature, not a PyTorch packed-sequence operation.
         recent = a[FEATS].tail(8).to_numpy(dtype=np.float32)
         seq = np.zeros((8,len(FEATS)+1),dtype=np.float32)
         seq[-len(recent):,:-1]=recent
         seq[-len(recent):,-1]=1
         pos = a.position.iloc[-1]
+        # Divide season totals by average scheduled team games rather than individual
+        # appearances. A forecast therefore represents expected production per team game,
+        # including the effect of historical missed time.
         pp = p[TARGETS].sum().to_numpy()/pden
         op = o[TARGETS].sum().to_numpy()/oden
         # Context explicitly includes opportunity, usage trends, availability and position.
+        # The static vector concatenates longer-term averages, recent three/eight-game
+        # means, appearance information and a one-hot position vector (one 1, other 0s).
+        # The original pipeline uses sums for both seasons even when a season is absent;
+        # accuracy_research.py introduces explicit missing-season treatment.
         context = np.r_[p[FEATS].sum().to_numpy()/pden,
                        o[FEATS].sum().to_numpy()/oden,
                        a[FEATS].tail(3).mean().to_numpy(),
                        a[FEATS].tail(8).mean().to_numpy(),
                        len(p)/pden,len(o)/oden,len(a),
                        [float(pos==v) for v in POS]]
+        # A simple comparison model: reuse the previous season's observed rate.
+        # A learned model is only useful if it can compete with such a baseline.
         baseline = np.maximum(0, pp)
         out[str(pid)] = (seq,context.astype(np.float32),baseline.astype(np.float32),pos)
     return out
 
+# Construct supervised examples: inputs known before each target year and labels
+# measured during that year. Multiple seasons provide repeated learning examples.
 def dataset(h,g,years,cutoff):
     s,x,b,y,p,t = [],[],[],[],[],[]
     for year in years:
         old_cut = min(cutoff,18 if year-1>=2021 else 17)
         snap = snapshot(h,year,old_cut,g)
+        # Group target-year game rows by player ID to get realized season totals.
         actual = h[h.season.eq(year)].groupby("player_id")[TARGETS].sum()
         denom = 17 if year>=2021 else 16
         # Keep players who stop appearing: missing target-season stats are zero.
         for pid,(seq,ctx,base,pos) in snap.items():
+            # This original pipeline treats a player with no target-season statistics as zero.
+            # The newer research panel checks roster membership before assigning that label.
             target = actual.loc[pid].to_numpy()/denom if pid in actual.index else np.zeros(len(TARGETS))
             s.append(seq);x.append(ctx);b.append(base);y.append(target);p.append(pos);t.append(year)
+    # Convert lists into arrays so rows can be indexed by training, validation or test year.
+    # s = sequences, x = context, b = baseline, y = labels, p = position, t = target year.
     return tuple(np.asarray(v) for v in (s,x,b,y,p,t))
 
+# NEURAL NETWORK: nn.Module is PyTorch's base class for a trainable model.
+# GRU stands for gated recurrent unit: it summarizes a time-ordered sequence
+# using learned update/reset gates and a recurrent hidden state.
 class DraftGRU(nn.Module):
     def __init__(self,ncontext):
         super().__init__()
+        # Input shape is (number of examples, 8 games, number of features + mask).
+        # The GRU has 32 hidden units, and batch_first puts the batch dimension first.
         self.encoder = nn.GRU(len(FEATS)+1,32,batch_first=True)
+        # The dense head combines the 32-dimensional final GRU state and static context.
+        # Linear layers learn affine transforms; ReLU supplies nonlinearity, LayerNorm
+        # normalizes activations, and dropout randomly masks activations during training.
+        # The final Softplus activation keeps all four predictions nonnegative.
         self.head = nn.Sequential(nn.Linear(32+ncontext,128),nn.LayerNorm(128),nn.ReLU(),
                                   nn.Dropout(.20),nn.Linear(128,64),nn.ReLU(),
                                   nn.Dropout(.15),nn.Linear(64,32),nn.ReLU(),nn.Linear(32,len(TARGETS)),
                                   nn.Softplus())
     def forward(self,s,x):
+        # The GRU returns the sequence of outputs and the final hidden state.
+        # [1][-1] extracts the last recurrent layer's final state; cat joins it to x.
         return self.head(torch.cat([self.encoder(s)[1][-1],x],dim=1))
 
+# PREPROCESSING: Standardization subtracts a training-set mean and divides by a
+# training-set standard deviation. Only actual game rows estimate sequence statistics.
+# A small standard-deviation floor avoids dividing by zero for constant features.
 def scalers(s,x):
     a = s[:,:,:-1][s[:,:,-1]>0]
     return (a.mean(0),np.maximum(a.std(0),1e-3),x.mean(0),np.maximum(x.std(0),1e-3))
 
+# Transform input arrays with the already fitted preprocessing parameters.
+# Clipping limits extreme standardized values; multiplying by the mask restores
+# zero padding. float32 is the numeric precision used by the PyTorch model.
 def tensors(s,x,sc):
     sm,ss,xm,xs=sc
     mask=s[:,:,-1:]
     z=np.concatenate([((s[:,:,:-1]-sm)/ss).clip(-10,10)*mask,mask],axis=2)
     return torch.from_numpy(z.astype("float32")),torch.from_numpy(((x-xm)/xs).clip(-10,10).astype("float32"))
 
+# Broadcast standard fantasy points plus receptions times the three PPR multipliers.
+# The resulting array has one row per player and one column per scoring format.
 def scores(v):
     return v[:,0,None]+v[:,1,None]*SCORING
 
+# Mean absolute error (MAE) is the average absolute prediction error in points.
+# Evaluate both standard passing scoring and the custom 0.10 yards / 6 TD scoring.
 def metric(y,pred):
     standard = np.abs(scores(y)-scores(pred)).mean()
     custom = np.abs((scores(y)+(.06*y[:,2]+2*y[:,3])[:,None])-(scores(pred)+(.06*pred[:,2]+2*pred[:,3])[:,None])).mean()
     return float((standard+custom)/2)
 
+# Inference uses evaluation mode (dropout disabled) and no gradient tracking.
+# Multiply the normalized neural outputs by SCALE to restore physical units.
 def predict(net,sc,s,x):
     net.eval()
     with torch.no_grad():
         return net(*tensors(s,x,sc)).numpy()*SCALE
 
+# TRAINING LOOP: train and valid contain row indices, not new feature arrays.
+# When valid is provided, choose the best epoch by its validation error; when it
+# is None, train for exactly the specified number of epochs.
 def fit(s,x,y,train,valid=None,epochs=100):
+    # Fixed pseudorandom seeds make weight initialization and batch shuffling more repeatable.
     torch.manual_seed(42)
     rng=np.random.default_rng(42)
+    # Fit preprocessing statistics on training examples only. Including future validation
+    # or test examples would leak information about the held-out data distribution.
     sc=scalers(s[train],x[train])
     st,xt=tensors(s,x,sc)
+    # Normalize the target columns to balance their numerical scales in the loss.
     target=torch.from_numpy((y/SCALE).astype("float32"))
     net=DraftGRU(x.shape[1])
+    # AdamW adjusts parameters using gradient estimates with decoupled weight decay.
+    # Smooth L1 (Huber-like) loss is quadratic near zero error and linear for large errors.
     opt=torch.optim.AdamW(net.parameters(),lr=.002,weight_decay=.01)
     loss_fn=nn.SmoothL1Loss(beta=.4)
     best=float("inf"); chosen=0; state=None
+    # An epoch is one pass through the training examples. Shuffle their order, then
+    # use mini-batches of at most 256 examples for each gradient update.
     for epoch in range(1,epochs+1):
         net.train()
         order=rng.permutation(train)
         for start in range(0,len(order),256):
             idx=order[start:start+256]
+            # PyTorch accumulates gradients by default. Clear the previous batch's gradients.
             opt.zero_grad()
+            # Forward pass: generate predictions and compare them with measured labels.
             loss=loss_fn(net(st[idx],xt[idx]),target[idx])
+            # Backpropagation computes derivatives of the loss with respect to model parameters.
             loss.backward()
+            # Clip the overall gradient norm to limit unstable updates, particularly in recurrent nets.
             nn.utils.clip_grad_norm_(net.parameters(),2.)
+            # Use the optimizer to update trainable weights and biases.
             opt.step()
+        # Validation measures generalization, not training error. Only keep a checkpoint
+        # when the error improves by the specified tolerance.
         if valid is not None:
             value=metric(y[valid],predict(net,sc,s[valid],x[valid]))
             if not np.isfinite(value): raise ValueError("Non-finite validation score")
             if value<best-1e-4:
                 best=value;chosen=epoch;state=copy.deepcopy(net.state_dict())
+            # Early stopping: terminate after nine epochs without sufficient improvement.
+            # The best epoch is restored below, not necessarily the last epoch executed.
             if epoch-chosen>=9: break
     if valid is not None:
         net.load_state_dict(state)
     return net,sc,chosen if valid is not None else epochs
 
+# PLAYER IDENTITY: Missing values can be None or pandas NaN; normalize these to empty text.
 def roster_clean(v):
     return "" if v is None or pd.isna(v) else str(v).strip()
 
+# Create a searchable name key by normalizing accents, punctuation and capitalization.
+# The optional suffix removal helps match records such as Jr. versus no suffix.
 def roster_name_key(name, strip_suffix=False):
     import re, unicodedata
     n=unicodedata.normalize("NFKD",str(name)).encode("ascii","ignore").decode().lower()
@@ -201,6 +307,8 @@ def roster_name_key(name, strip_suffix=False):
         n=re.sub(r"\s*,?\s+(?:jr\.?|sr\.?|ii|iii|iv|v)\s*$","",n)
     return re.sub(r"[^a-z0-9]","",n)
 
+# Build lookup tables from observed statistics. Sets retain all possible IDs, so
+# ambiguous names are not automatically assumed to refer to one player.
 def roster_identity(h, previous):
     # Use all known name variants for each ID, not just the last observed name.
     # Team changes do not affect identity; suffix aliases are only used when unique.
@@ -213,6 +321,8 @@ def roster_identity(h, previous):
             aliases.setdefault((roster_name_key(name,True),p.position),set()).add(str(p.player_id))
     return set(hist.player_id.astype(str)),exact,aliases
 
+# Prefer stable identifiers to names, and only accept an unambiguous match.
+# A team name is deliberately not part of the identity key because players move.
 def resolve_roster_id(p,name,pos,identity,crosswalk):
     ids,exact,aliases=identity
     clean=roster_clean
@@ -235,12 +345,17 @@ def resolve_roster_id(p,name,pos,identity,crosswalk):
         if len(candidates)>1:return supplied[0],"Ambiguous name"
     return supplied[0] or next((i for i in supplied if i.startswith("00-")),""),"No recent history match"
 
+# Merge several roster sources in order. A later source may replace an earlier
+# record for the same resolved ID with more current roster information.
 def roster(h, previous):
     clean=roster_clean
     identity=roster_identity(h,previous)
     hist_ids=identity[0]
+    # A crosswalk maps identifiers used by different data providers to NFL history IDs.
     crosswalk={}
     result={}; counts={}; inactive={"RET","CUT","UFA","FA","RETIRED","RELEASED","FREE AGENT","WAV","WA","TRD"}
+    # Collect roster sources separately so the identifier crosswalk can be constructed
+    # before matching the current roster to game statistics.
     feeds=[]
     for source,url in [("season_roster",BASE+f"rosters/roster_{previous}.parquet"),("weekly_roster",BASE+f"weekly_rosters/roster_weekly_{previous}.parquet")]:
         try:
@@ -269,6 +384,8 @@ def roster(h, previous):
             if p.get("active") is not False:sleeper.append(dict(p,sleeper_id=sid))
         feeds.append(("sleeper",sleeper))
     except Exception as e:print(f"Roster warning sleeper: {e}")
+    # Process each source's player records. Filter to relevant positions and roster status,
+    # then choose a stable key and preserve metadata for the website.
     for source,rows in feeds:
         for p in rows:
             pos=clean(p.get("position"))
@@ -286,11 +403,14 @@ def roster(h, previous):
                     n=float(p.get("depth_chart_order"))
                     if np.isfinite(n) and n>=1 and n.is_integer():order=int(n)
                 except (TypeError,ValueError):pass
+            # A dictionary enforces at most one record per resolved key; later sources overwrite it.
             result[key]={"id":key,"name":name,"team":club,"position":pos,"status":status,"source":source,
                          "depth_order":order,"last_name":clean(p.get("last_name")),"history_match":match}
         counts[source]=len(result)
     # Remove duplicate *unmatched* roster entries only if a single ranked identity has
     # the same suffix-normalized full name and position. Keep ambiguous records visible.
+    # Perform the final duplicate check only where the unmatched alias has a unique
+    # corresponding recent-history identity.
     matched={}
     for key,p in result.items():
         if key in hist_ids:matched.setdefault((roster_name_key(p["name"],True),p["position"]),set()).add(key)
@@ -309,13 +429,18 @@ def roster(h, previous):
             print("Etienne roster audit:",json.dumps(p), "recent_history_rows",int((h.player_id.eq(pid)&h.season.ge(previous-1)).sum()))
     return result
 
+# For each current team, find a provisional quarterback label for receivers.
+# This is display metadata, not an input to the original neural network.
 def quarterback_labels(h, roster_records, previous, cutoff):
     """Provisional team QB: explicit depth chart first, then recorded passing usage."""
+    # Use passing attempts as evidence of recent QB usage on a particular team.
     recent=h[h.position.eq("QB")&h.season.eq(previous)&h.week.le(cutoff)]
     all_usage=recent.groupby(["team","player_id"]).attempts.sum().to_dict()
     short_usage=recent[recent.week.gt(cutoff-8)].groupby(["team","player_id"]).attempts.sum().to_dict()
     old_usage=h[h.position.eq("QB")&h.season.eq(previous-1)].groupby("player_id").attempts.sum().to_dict()
     candidates={}
+    # Match current roster identity to the historical feature snapshot. Unresolved IDs
+    # or incompatible positions are left unranked instead of inventing a forecast.
     for pid,r in roster_records.items():
         if r["position"]=="QB" and r["team"]:
             candidates.setdefault(r["team"],[]).append(r)
@@ -324,6 +449,7 @@ def quarterback_labels(h, roster_records, previous, cutoff):
         def usage(r):
             k=(club,r["id"])
             return (short_usage.get(k,0),all_usage.get(k,0),old_usage.get(r["id"],0))
+        # Prefer explicit starter depth-chart information; otherwise compare actual usage.
         starters=[r for r in rows if r.get("depth_order")==1]
         if starters:
             chosen=max(starters,key=usage)
@@ -341,6 +467,8 @@ def quarterback_labels(h, roster_records, previous, cutoff):
         result[club]={"name":name,"last_name":surname,"source":source}
     return result
 
+# Convert a season-average prediction into schedule rows only when all 17 games
+# are known. These are not opponent-specific predictions; bye weeks receive zero.
 def weekly_schedule(g,year,club,rate):
     q=g[g.season.eq(year)&(g.home_team.eq(club)|g.away_team.eq(club))]
     # Don't invent precise bye or opponent information for unreleased schedules.
@@ -350,14 +478,18 @@ def weekly_schedule(g,year,club,rate):
     return [{"week":w,"opponent":lookup.get(w,"BYE"),"points":rate if w in lookup else [0.,0.,0.]}
             for w in range(1,19)]
 
+# DEFENSES: D/ST is modeled separately with historical team statistics, not a GRU.
 DEF_FIELDS = ["def_sacks","def_interceptions","fumble_recovery_opp","def_tds",
               "special_teams_tds","def_safeties","def_punt_blocks","def_fg_blocks","def_pat_blocks"]
 CLUBS = dict(zip("ARI ATL BAL BUF CAR CHI CIN CLE DAL DEN DET GB HOU IND JAX KC LAC LAR LV MIA MIN NE NO NYG NYJ PHI PIT SEA SF TB TEN WAS".split(),
     ["Arizona Cardinals","Atlanta Falcons","Baltimore Ravens","Buffalo Bills","Carolina Panthers","Chicago Bears","Cincinnati Bengals","Cleveland Browns","Dallas Cowboys","Denver Broncos","Detroit Lions","Green Bay Packers","Houston Texans","Indianapolis Colts","Jacksonville Jaguars","Kansas City Chiefs","Los Angeles Chargers","Los Angeles Rams","Las Vegas Raiders","Miami Dolphins","Minnesota Vikings","New England Patriots","New Orleans Saints","New York Giants","New York Jets","Philadelphia Eagles","Pittsburgh Steelers","Seattle Seahawks","San Francisco 49ers","Tampa Bay Buccaneers","Tennessee Titans","Washington Commanders"]))
 
+# Vectorized conversion of points allowed into the configured fantasy scoring bands.
 def allowed_points(pa):
     return np.select([pa==0,pa<=6,pa<=13,pa<=20,pa<=27,pa<=34],[10,7,4,1,0,-1],default=-4)
 
+# Combine a team's defensive events with its actual opponent scoreboard points.
+# This scoring is an approximation, not necessarily identical to every league.
 def defense_history(g,season,cutoff):
     d=pd.read_parquet(io.BytesIO(fetch(BASE+f"stats_team/stats_team_week_{season}.parquet").content))
     needed=set(["season","week","team","season_type"]+DEF_FIELDS)
@@ -368,6 +500,7 @@ def defense_history(g,season,cutoff):
     q=g[g.season.eq(season)&g.week.le(cutoff)&g.finished]
     a=q[["season","week","home_team","away_team","away_score"]].rename(columns={"home_team":"team","away_team":"opponent","away_score":"allowed"})
     b=q[["season","week","away_team","home_team","home_score"]].rename(columns={"away_team":"team","home_team":"opponent","home_score":"allowed"})
+    # Represent every NFL game as two team observations, one for each participating club.
     base=pd.concat([a,b],ignore_index=True)
     d=base.merge(d[["season","week","team"]+DEF_FIELDS],on=["season","week","team"],how="left",validate="one_to_one")
     if d[DEF_FIELDS].isna().any().any():raise ValueError(f"Incomplete team statistics for {season}")
@@ -376,12 +509,16 @@ def defense_history(g,season,cutoff):
                  d.def_punt_blocks+d.def_fg_blocks+d.def_pat_blocks)+6*(d.def_tds+d.special_teams_tds)+allowed_points(d.allowed.to_numpy())
     return d
 
+# Estimate defensive production using a weighted combination of the two seasons.
+# Regressing toward the league mean reduces the effect of unusually noisy events.
 def defenses(g,year,cutoff):
     recent=defense_history(g,year-1,cutoff)
     old=defense_history(g,year-2,18)
     if set(recent.team)!=set(CLUBS) or set(old.team)!=set(CLUBS):raise ValueError("Expected all 32 NFL teams")
     league=float(pd.concat([recent,old]).points.mean())
     # Regress to league mean with four pseudo-games to reduce noisy turnover/TD effects.
+    # Four pseudo-games at league-average production provide a simple shrinkage prior.
+    # This pulls small or extreme samples toward a more stable estimate.
     def rate(d,club):
         v=d.loc[d.team.eq(club),"points"]
         return (v.sum()+4*league)/(len(v)+4)
@@ -394,6 +531,8 @@ def defenses(g,year,cutoff):
     print("Ranked all 32 D/ST units")
     return result
 
+# ORCHESTRATION: Download, construct historical examples, validate and test,
+# refit, predict rostered players, and export a JSON file for the browser.
 def run(year):
     g=schedule()
     previous=year-1
@@ -403,14 +542,20 @@ def run(year):
     if len(years)<4: raise ValueError("Insufficient completed seasons")
     frames=[stats(v) for v in range(min(years)-2,year)]
     h=enrich(pd.concat(frames,ignore_index=True))
+    # Use actual completed game IDs to exclude future or unplayed events.
     finished=set(g.loc[g.finished,"game_id"])
     h=h[h.game_id.isin(finished)]
     s,x,b,y,p,t=dataset(h,g,years,cutoff)
+    # Use chronological splits, not a random mix of player-seasons. The latest completed
+    # year is the historical test; the preceding year is used to select a model.
     test_year=years[-1];val_year=years[-2]
+    # Boolean year comparisons identify the rows in the three nonoverlapping partitions.
     train=np.flatnonzero(t<val_year);val=np.flatnonzero(t==val_year);test=np.flatnonzero(t==test_year)
     net,sc,epochs=fit(s,x,y,train,val)
     val_pred=predict(net,sc,s[val],x[val]); test_pred=predict(net,sc,s[test],x[test])
     metrics={}; choices={}
+    # Compare the GRU and historical baseline independently at each position, choosing
+    # with validation error and reporting the selected method's error on the test year.
     for pos in POS:
         v=p[val]==pos; z=p[test]==pos
         if not v.any() or not z.any(): raise ValueError("Position absent from evaluation")
@@ -424,6 +569,8 @@ def run(year):
                       "test_selected_mae":round(metric(y[test][z],selected),3),
                       "test_players":int(z.sum())}
     # Refit using the validation-selected epoch count, after untouched test reporting.
+    # Refit for the chosen epoch count using all available completed training seasons.
+    # This final fitted model is used for forecasts, not to revise the earlier test score.
     net,sc,_=fit(s,x,y,np.arange(len(y)),epochs=epochs)
     snap=snapshot(h,year,cutoff,g)
     players=[]; unranked=[]
@@ -438,6 +585,8 @@ def run(year):
             unranked.append(dict(r,unranked_reason="Position differs from historical statistics: "+oldpos));continue
         method=choices[r["position"]]
         rate=predict(net,sc,seq[None],ctx[None])[0] if method=="GRU" else base
+        # Avoid assigning small predicted passing contributions to non-QBs when the previous
+        # season baseline recorded neither passing yards nor passing touchdowns.
         if oldpos!="QB" and base[2]==0 and base[3]==0:
             rate=rate.copy();rate[2:]=0
         points=np.maximum(0,scores(rate[None])[0])
@@ -450,6 +599,8 @@ def run(year):
                             history_games=int(seq[:,-1].sum())))
     if len(players)<100: raise ValueError(f"Too few rostered players matched to historical data: {len(players)} ranked, {len(unranked)} unranked")
     players.extend(defenses(g,year,cutoff))
+    # The output includes forecast components, model metadata and evaluation metrics.
+    # The browser reads these values to adjust scoring and calculate draft recommendations.
     data={"schema":2,"season":year,"updated":NOW.isoformat(),"prior_cutoff_week":cutoff,
           "prior_season":previous,"games":17,"validation_season":val_year,
           "test_season":test_year,"epochs":epochs,"metrics":metrics,
@@ -459,10 +610,15 @@ def run(year):
     SITE.mkdir(exist_ok=True)
     tmp=SITE/"projections.tmp"
     tmp.write_text(json.dumps(data,allow_nan=False,separators=(",",":")),encoding="utf-8")
+    # Write a temporary file first and replace the destination only after serialization succeeds.
+    # This helps avoid leaving a partially written JSON file.
     tmp.replace(SITE/"projections.json")
     print(json.dumps({k:data[k] for k in ("season","prior_cutoff_week","epochs","metrics")},indent=2))
     print(f"Ranked {len(players)}; unranked {len(unranked)}")
 
+# TESTING: Small artificial inputs exercise shapes, finite/nonnegative outputs,
+# scoring, roster matching and schedule behavior without a full NFL training run.
+# These smoke tests catch basic programming mistakes, not all prediction errors.
 def self_test():
     rng=np.random.default_rng(42)
     s=rng.random((32,8,len(FEATS)+1)).astype("float32");s[:,:,-1]=1
@@ -503,6 +659,8 @@ def self_test():
     print("Roster ID, name suffix, collision and crosswalk tests passed")
     print("Synthetic model, scoring, schedule and QB-label smoke tests passed")
 
+# The main guard runs the CLI only when this file is executed directly, not imported.
+# This allows other modules to reuse its functions without starting training.
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--season",type=int,default=NOW.year+(NOW.month>=9))
