@@ -1,0 +1,1 @@
+importScripts("strategy.js");self.onmessage=e=>{try{self.postMessage({ok:true,...DraftStrategy.simulate(...e.data)})}catch(err){self.postMessage({ok:false,error:String(err)})}};
