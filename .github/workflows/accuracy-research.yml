@@ -1,0 +1,30 @@
+name: Draft accuracy research — 2022 onward
+on:
+  push:
+    branches: [accuracy-v2]
+    paths: ['research/**', '.github/workflows/accuracy-research.yml', 'accuracy_research.py']
+permissions:
+  contents: read
+concurrency:
+  group: draft-accuracy-research
+  cancel-in-progress: true
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: |
+          pip install -r requirements.txt
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+      - run: python accuracy_research.py --self-test
+      - run: python accuracy_research.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: draft-accuracy-report
+          path: research-output/accuracy-report.json
+          if-no-files-found: error
