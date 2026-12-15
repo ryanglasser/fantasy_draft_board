@@ -5,7 +5,7 @@ on:
     - cron: '43 12 * * *'
   push:
     branches: [main]
-    paths: ['model.py', 'site/**', 'requirements.txt', '.github/workflows/deploy.yml']
+    paths: ['model.py', 'hybrid.py', 'accuracy_research.py', 'accuracy_ablation.py', 'site/**', 'requirements.txt', '.github/workflows/deploy.yml']
 permissions:
   contents: read
   pages: write
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,8 +26,8 @@ jobs:
       - run: |
           pip install -r requirements.txt
           pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
-      - run: python model.py --self-test
-      - run: python model.py
+      - run: python hybrid.py --self-test
+      - run: python hybrid.py
       - uses: actions/upload-artifact@v4
         with:
           name: draft-board-preview
