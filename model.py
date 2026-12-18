@@ -431,6 +431,46 @@ def roster(h, previous):
             print("Etienne roster audit:",json.dumps(p), "recent_history_rows",int((h.player_id.eq(pid)&h.season.ge(previous-1)).sum()))
     return result
 
+def notable_backups(h, roster_records, previous, cutoff):
+    """Flag clear RB2 candidates without changing any fantasy projection."""
+    recent = h[h.position.eq("RB") & h.season.eq(previous) & h.week.le(cutoff)]
+    unavailable = {"OUT", "IR", "INJURED RESERVE", "PUP", "SUSPENDED", "DOUBTFUL", "INACTIVE"}
+    for club, games in recent.groupby("team"):
+        backs = [p for p in roster_records.values() if p["team"] == club and p["position"] == "RB"]
+        first = [p for p in backs if p["depth_order"] == 1]
+        second = [p for p in backs if p["depth_order"] == 2]
+        # A tie at either depth leaves the succession plan unclear.
+        if len(first) != 1 or len(second) != 1:
+            continue
+        starter, backup = first[0], second[0]
+        if backup["status"].upper() in unavailable:
+            continue
+
+        # Count a target even when the pass was incomplete. It still represents
+        # a chance to touch the ball. Restrict both players to their current team.
+        window = games[games.week.isin(sorted(games.week.unique())[-8:])]
+        usage = (window.carries + window.targets).groupby(window.player_id).sum()
+        other = [usage.get(p["id"], 0) for p in backs
+                 if p not in (starter, backup) and p["status"].upper() not in unavailable]
+        if max(other, default=0) >= max(1, usage.get(backup["id"], 0)):
+            continue
+
+        # Compare the starter with the entire backfield in games he played.
+        # A missed game should not make a workhorse look like a committee back.
+        starts = window[window.player_id.eq(starter["id"])]
+        if len(starts) < 4:
+            continue
+        shared = window[window.week.isin(starts.week)]
+        chances = float((starts.carries + starts.targets).sum())
+        total = float((shared.carries + shared.targets).sum())
+        if chances < 15 * len(starts) or chances < 0.60 * total:
+            continue
+        backup["backup_for"] = {"name": starter["name"], "id": starter["id"],
+                                "share": round(100 * chances / total, 1),
+                                "opportunities": round(chances / len(starts), 1),
+                                "games": len(starts)}
+
+
 # For each current team, find a provisional quarterback label for receivers.
 # This is display metadata, not an input to the original neural network.
 def quarterback_labels(h, roster_records, previous, cutoff):
@@ -577,6 +617,7 @@ def run(year):
     snap=snapshot(h,year,cutoff,g)
     players=[]; unranked=[]
     roster_records=roster(h,previous)
+    notable_backups(h,roster_records,previous,cutoff)
     team_qbs=quarterback_labels(h,roster_records,previous,cutoff)
     print(f"Provisional quarterback labels for {len(team_qbs)} teams")
     for pid,r in roster_records.items():
