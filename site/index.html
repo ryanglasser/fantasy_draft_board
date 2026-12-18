@@ -17,15 +17,6 @@ details{margin:18px 0;background:white;padding:12px;border:1px solid var(--line)
 .backups .team{font-size:12px;line-height:1.55}
 .backups .workload{font-size:11px;color:#6d3744;font-weight:500;margin-top:3px}
 .backups details{margin:0;font-size:12px;border:0}
-@media screen and (min-width:1640px){
-  .board{grid-template-columns:repeat(4,minmax(0,1fr)) minmax(255px,.8fr)}
-  .qb-group{display:contents}
-  .backups{order:1}
-}
-@media screen and (max-width:590px){
-  .qb-group{display:contents}
-  .backups{grid-row:3}
-}
 </style></head><body><header><h1><span id="season">Fantasy</span> Draft Board</h1><p>Neural season projections · position-by-position draft sheet</p></header>
 <main><div class="bar"><div><label for="scoring">Scoring</label><select id="scoring"><option value="2">Full PPR (ESPN)</option><option value="1">Half PPR (Yahoo)</option><option value="0">Standard</option></select></div>
 <div><label for="passTD">Pass TD points</label><input id="passTD" type="number" min="0" max="20" step="0.5" value="6"></div><div><label for="passYds">Points / pass yard</label><input id="passYds" type="number" min="0" max="1" step="0.01" value="0.10"></div><button id="standardPass" type="button">Standard passing</button><button id="customPass" type="button">My passing rules</button><div><label for="query">Find a player</label><input id="query" type="search" placeholder="Player, starter or team"></div>
