@@ -398,7 +398,9 @@ def roster(h, previous):
             pid,match=resolve_roster_id(p,name,pos,identity,crosswalk)
             key=pid or "name:"+roster_name_key(name)+":"+pos
             order=None
-            if source=="sleeper" and pos=="QB":
+            # Keep the NFL depth chart separate from fantasy rankings. A missing
+            # order stays None so the board can show TBD instead of guessing.
+            if source=="sleeper" and pos in ("QB","RB","WR"):
                 try:
                     n=float(p.get("depth_chart_order"))
                     if np.isfinite(n) and n>=1 and n.is_integer():order=int(n)
