@@ -45,11 +45,11 @@ class TestOpportunity(unittest.TestCase):
         np.testing.assert_allclose(capped[0]/capped[1],volume[0]/volume[1])
 
     def test_factor_recomposition(self):
-        # Seven games with offensive activity do not imply 17 healthy games.
+        # No separate availability multiplier may reduce a per-appearance line.
         y=np.array([[0,3,0,0,5,7,0,0,28,40,.2,.3,0],[0]*13],float)
-        f,w=o.factor_targets(y,[2025,2025],["a","b"],{2025:{"a":7}})
-        self.assertAlmostEqual(f[0,0],7/17)
-        self.assertEqual(w[1,1],0)
+        f,w=o.factor_targets(y)
+        self.assertEqual(f.shape,(2,12))
+        self.assertEqual(w[1,3],0)
         np.testing.assert_allclose(o.compose(f),[[9.8,3,0,0],[0]*4],atol=1e-5)
         np.testing.assert_allclose(o.compose(f,np.array(["A","B"]),np.array([[5,7,5],[1,1,1]])),o.compose(f),atol=1e-5)
 
