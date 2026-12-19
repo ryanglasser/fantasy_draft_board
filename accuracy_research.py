@@ -108,49 +108,17 @@ def snapshot(h,g,year,cut):
     prev=year-1
     d=h[(h.season.eq(prev)&h.week.le(cut))|h.season.eq(prev-1)]
     out={}
-    den1=m.avg_team_games(g,prev,cut);den2=m.avg_team_games(g,prev-1,18)
     for pid,a in d.groupby("player_id",sort=False):
         a=a.sort_values(["season","week"]);p=a[a.season.eq(prev)];o=a[a.season.eq(prev-1)]
-        # Missing season is unknown, not zero. Impute from available season and add missing flag.
-        # Only actually observed game rows enter recent form; no pre-NFL fake games.
-        cols=m.FEATS+ADV
-        # Use season totals per scheduled team game for player features, but mean observed
-        # team features. Return None for a completely absent season.
-        def aggregate(b,den):
-            if b.empty:return None
-            return np.r_[b[cols].sum(min_count=1).to_numpy()/den,b[TEAM].mean().to_numpy()]
-        v1=aggregate(p,den1);v2=aggregate(o,den2)
-        # Copy the observed season into the absent block instead of inventing a pre-career
-        # zero season. Presence flags below distinguish the imputed block from observed data.
-        if v1 is None:v1=v2.copy()
-        if v2 is None:v2=v1.copy()
-        # Eight most recent actual game rows are placed in a fixed-size padded sequence.
-        # The last channel is an observation indicator, not a recurrent-layer skip instruction.
-        seq=np.zeros((8,len(FEATS)+1),dtype=np.float32);recent=a[FEATS].tail(8).to_numpy(dtype=np.float32)
-        seq[-len(recent):,:-1]=recent;seq[-len(recent):,-1]=1
+        if p.empty:p=o
+        if o.empty:o=p
+        seq=m.recent_games(a,FEATS)
         pos=a.position.iloc[-1]
-        # Concatenate two season summaries, recent form, availability fractions, explicit
-        # season-presence flags, history count and one-hot position indicators.
-        ctx=np.r_[v1,v2,a[FEATS].tail(3).mean().to_numpy(),a[FEATS].tail(8).mean().to_numpy(),
-                  len(p)/den1 if len(p) else np.nan,len(o)/den2 if len(o) else np.nan,
-                  float(len(p)>0),float(len(o)>0),len(a),[float(pos==k) for k in m.POS]]
+        ctx=np.r_[p[FEATS].mean().to_numpy(),o[FEATS].mean().to_numpy(),
+                  a[FEATS].tail(3).mean().to_numpy(),a[FEATS].tail(8).mean().to_numpy(),
+                  [float(pos==k) for k in m.POS]]
         out[pid]=(seq,ctx.astype(np.float32),pos,a.display_name.iloc[-1])
     return out
-
-# Retrieve historical roster IDs so we can distinguish a rostered player who recorded
-# no stats from a player whose target-season membership is unknown.
-def roster_ids(year):
-    # Used ONLY for historical outcome membership, never as a predictive feature.
-    # An absent player is not a zero unless there is evidence of NFL roster membership.
-    try:
-        d=pd.read_parquet(io.BytesIO(m.fetch(m.BASE+f"rosters/roster_{year}.parquet").content))
-        if "gsis_id" not in d:raise ValueError("missing gsis_id")
-        ids=set(d.gsis_id.dropna().astype(str))
-        if len(ids)<500:raise ValueError("unexpectedly small roster")
-        return ids
-    except Exception as e:
-        print(f"Roster outcome membership unavailable for {year}: {e}")
-        return set()
 
 # Assemble a common player-season dataset for fair comparison of old and new inputs.
 # Each example carries both feature representations, the baseline and actual targets.
@@ -159,25 +127,19 @@ def panel(h,g,years,cutoff):
     for year in years:
         cut=min(cutoff,18 if year-1>=2021 else 17)
         a=snapshot(h,g,year,cut);old=m.snapshot(h,year,cut,g)
-        observed=h[h.season.eq(year)].groupby("player_id")[["residual"]+CATS].sum()
-        membership=roster_ids(year)
-        denom=17 if year>=2021 else 16
-        missing=0;confirmed=0
+        observed=m.per_game(h,year,["residual"]+CATS)
+        missing=0
         for pid,(seq,ctx,pos,name) in a.items():
-            # Observed target-year season totals become labels per scheduled team game.
-            # If no stats exist, assign a zero only with roster evidence; otherwise exclude the row.
-            if pid in observed.index:
-                y=observed.loc[pid].to_numpy(dtype=np.float32)/denom
-            elif pid in membership:
-                y=np.zeros(len(SCALE),dtype=np.float32);confirmed+=1
-            else:
-                missing+=1;continue
+            if pid not in observed.index:
+                missing+=1
+                continue
+            y=observed.loc[pid].to_numpy(dtype=np.float32)
             s0,x0,b0,_=old[pid]
             rows.append((seq,ctx,s0,x0,b0,y,pos,year,pid,name))
         # Record sample coverage, including rookies without prior history. This makes the
         # limits of the evaluation explicit instead of silently dropping observations.
-        coverage[str(year)]={"eligible":len(a)-missing,"unknown_excluded":missing,
-            "rostered_zero_stat_seasons":confirmed,"actual_players_without_prior_history":len(set(observed.index)-set(a))}
+        coverage[str(year)]={"eligible":len(a)-missing,"no_appearance_excluded":missing,
+            "actual_players_without_prior_history":len(set(observed.index)-set(a))}
     return tuple(np.asarray(v) for v in zip(*rows)),coverage
 
 # MULTI-TARGET GRU: This network predicts statistics rather than only fantasy points.
@@ -406,21 +368,21 @@ def self_test():
     assert np.allclose(mix(a,e,.1),[[1]*6,[0]*6])
     try:mix(a,e,.11);raise AssertionError("cap not enforced")
     except ValueError:pass
-    # Test absence without a fabricated zero season and explicit feature mask.
+    # Test absence without a fabricated zero season and any availability inputs.
     sample=pd.DataFrame({"player_id":["rookie"],"season":[2023],"week":[1],"position":["WR"],"display_name":["Rookie"]})
     for c in FEATS:sample[c]=1.
     g=pd.DataFrame({"season":[2023,2022],"week":[1,1],"finished":[True,True]})
     assert not snapshot(sample,g,2023,18)
     seq,ctx,_,_=snapshot(sample,g,2024,18)["rookie"]
-    assert seq[:,-1].sum()==1 and ctx[-7]==1 and ctx[-6]==0
-    assert np.isnan(ctx[-8]) # prior-to-debut availability unknown, not zero
+    assert np.all(seq==1) and np.all(ctx[:-4]==1)
+    assert len(ctx)==4*len(FEATS)+4
     rng=np.random.default_rng(42)
     s=rng.random((24,8,len(FEATS)+1)).astype("float32");s[:,:,-1]=1
     x=rng.random((24,20)).astype("float32");y=rng.random((24,len(SCALE))).astype("float32")
     net,sc,ep=fit(s,x,y,np.arange(16),np.arange(16,24),epochs=2)
     pred=infer(net,sc,s,x)
     assert pred.shape==y.shape and np.isfinite(pred).all() and (pred[:,1]<=pred[:,4]).all()
-    print("Opportunity model, scoring, rookie masks and external cap smoke tests passed")
+    print("Opportunity model, scoring, rookie history and external cap smoke tests passed")
 
 # Run the research experiment or just its smoke tests when invoked from the CLI.
 if __name__=="__main__":
