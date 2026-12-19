@@ -31,6 +31,16 @@ def red_zone(plays, cutoff):
     return pd.DataFrame(counts)
 
 
+def latest_rosters(roster, cutoff):
+    # Teams on bye can be absent from the final week. Use each club's own
+    # most recent snapshot. Ignore stale rosters and resolve trades by date.
+    roster = roster[roster.week.between(max(1,cutoff-2),cutoff)].copy()
+    roster = roster[roster.week.eq(roster.groupby("team").week.transform("max"))]
+    roster = roster.drop_duplicates(["team","gsis_id","week"])
+    roster = roster[roster.week.eq(roster.groupby("gsis_id").week.transform("max"))]
+    return roster.drop_duplicates("gsis_id",keep=False)
+
+
 def team_context(stats, roster):
     # Measure opportunities left by players absent from this team's latest
     # known roster, including trades. No target-year transaction data is used.
@@ -59,10 +69,12 @@ def history(m,h,cutoff):
             roster = roster[roster.game_type.eq("REG")]
         roster = roster[roster.week.between(1,cutoff)].dropna(subset=["gsis_id","team"]).copy()
         roster["team"] = roster.team.map(m.team)
-        roster = roster[roster.week.eq(roster.week.max())].drop_duplicates("gsis_id",keep=False)
-        if roster.team.nunique()<30:
-            raise ValueError(f"Insufficient weekly rosters {yr}")
+        roster = latest_rosters(roster,cutoff)
         volume,vacated = team_context(games,roster)
+        known = roster.groupby("team").gsis_id.nunique().reindex(volume.index,fill_value=0)
+        # Missing teams must not be interpreted as losing every player.
+        vacated.loc[known<35,:] = np.nan
+        print("Teams with roster coverage",yr,int((known>=35).sum()),flush=True)
         snaps = fetch_table(m,f"snap_counts/snap_counts_{yr}")
         snaps = snaps[snaps.game_type.eq("REG") & snaps.offense_snaps.gt(0)].copy()
         snaps["pid"] = snaps.pfr_player_id.map(cross)
