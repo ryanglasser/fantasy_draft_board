@@ -33,16 +33,16 @@ SPECS={
 METRICS=["mae","rmse","custom_ppr_mae","common_top_mae","top_overlap","top_bias"]
 
 # Extract only the chosen feature families from both sequence and context arrays.
-# Preserve the mask, availability information and position indicators in every variant.
+# Preserve the mask and position indicators in every variant.
 def subset(s,x,kind):
-    # Each context contains four feature blocks followed by availability flags and position.
+    # Each context contains four feature blocks followed by position.
     n=len(r.FEATS);base=len(m.FEATS);adv=len(r.ADV)
-    if x.shape[1]!=4*n+9:raise ValueError("Unexpected context shape")
+    if x.shape[1]!=4*n+4:raise ValueError("Unexpected context shape")
     # All variants use the original base features; append optional groups by experiment.
     keep=list(range(base))
     if kind in ("opportunity","all"):keep+=list(range(base,base+adv))
     if kind in ("team","all"):keep+=list(range(base+adv,n))
-    return s[:,:,keep+[n]],x[:,[i+k*n for k in range(4) for i in keep]+list(range(4*n,4*n+9))]
+    return s[:,:,keep+[n]],x[:,[i+k*n for k in range(4) for i in keep]+list(range(4*n,4*n+4))]
 
 # A configurable GRU with the same dense architecture but variable input widths and
 # output dimension (4 direct outputs or 13 individual-stat outputs).
@@ -304,9 +304,9 @@ def self_test():
     r.self_test()
     rng=np.random.default_rng(42);n=len(r.FEATS)
     s=rng.random((32,8,n+1)).astype("float32");s[:,:,-1]=1
-    x=rng.random((32,4*n+9)).astype("float32");y=rng.random((32,len(r.SCALE))).astype("float32")
+    x=rng.random((32,4*n+4)).astype("float32");y=rng.random((32,len(r.SCALE))).astype("float32")
     pos=np.array(m.POS*8);t=np.array([2022]*16+[2023]*16);b=scoring(r.four(y))
-    a,c=subset(s,x,"base");assert a.shape[2]==len(m.FEATS)+1 and c.shape[1]==4*len(m.FEATS)+9
+    a,c=subset(s,x,"base");assert a.shape[2]==len(m.FEATS)+1 and c.shape[1]==4*len(m.FEATS)+4
     for label in ("direct_control","individual_outputs_only","starter_weighted_enhanced"):
         spec=SPECS[label];a,c=subset(s,x,spec[0])
         net,sc,ep=fit(a,c,y,b,pos,t,np.arange(24),np.arange(24,32),spec,epochs=2)
