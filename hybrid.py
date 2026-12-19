@@ -4,6 +4,7 @@
 # projections.json. Draft value and simulated draft priority are computed separately
 # in the browser; this module forecasts football performance.
 import argparse,json
+import free_data
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -86,6 +87,34 @@ def apply_rate(p,rate,g,year):
 
 # PRODUCTION WORKFLOW: Run the original pipeline first and then replace only the
 # three approved positions with outputs of the validated selection procedure.
+def fit_fold(arrays,valyr,target):
+    """Reuse the production selection procedure in every historical fold."""
+    s,x,s0,x0,b,y,pos,t,pid,name=arrays
+    fs,fx,fs0,fx0,fb=target
+    tr=np.flatnonzero(t<valyr);va=np.flatnonzero(t==valyr);past=np.flatnonzero(t<=valyr)
+    y4=r.four(y);bscore=a.scoring(b)
+    # Fit the original GRU on the chronological training subset to obtain validation outputs.
+    base,bs,ep=m.fit(s0,x0,y4,tr,va)
+    valid={"existing_gru":m.predict(base,bs,s0[va],x0[va]),"historical":b[va]}
+    # Refit the original comparison network on all completed target seasons at its chosen epoch.
+    base,bs,_=m.fit(s0,x0,y4,past,epochs=ep)
+    future={"existing_gru":m.predict(base,bs,fs0,fx0),"historical":fb}
+    epochs={"existing_gru":ep}
+    # Repeat for all nine candidate specifications. Each has its own trained parameters,
+    # feature selection, preprocessing and validation-selected training duration.
+    for label,spec in a.SPECS.items():
+        # Apply the same feature family to historical training inputs and future inputs.
+        ss,xx=a.subset(s,x,spec[0]);sf,xf=a.subset(fs,fx,spec[0])
+        net,sc,n=a.fit(ss,xx,y,bscore,pos,t,tr,va,spec)
+        # Save validation predictions before refitting so they can be used for method selection.
+        valid[label]=a.infer(net,sc,ss[va],xx[va])
+        # Refit with all eligible labels, then predict the upcoming season from its input snapshot.
+        net,sc,_=a.fit(ss,xx,y,bscore,pos,t,past,None,spec,epochs=n)
+        future[label]=a.infer(net,sc,sf,xf);epochs[label]=n
+        print("Production candidate fitted:",label,n,flush=True)
+    return valid,future,epochs
+
+
 def run(year):
     # Original model generates the exact same TE and D/ST forecasts as before.
     # Staged Pages output is not published until this entire hybrid build succeeds.
@@ -109,10 +138,10 @@ def run(year):
     arrays,coverage=r.panel(h,g,years,cutoff)
     s,x,s0,x0,b,y,pos,t,pid,name=arrays
     # Derive the six scoring-format baseline, four-component target and actual scoring vectors.
-    bscore=a.scoring(b);y4=r.four(y);actual=r.category_scores(y)
+    y4=r.four(y);actual=r.category_scores(y)
     # Use the most recent completed season to select current models; use earlier seasons
     # for initial fitting. The final refit includes the validation year.
-    valyr=years[-1];tr=np.flatnonzero(t<valyr);va=np.flatnonzero(t==valyr);past=np.arange(len(t))
+    valyr=years[-1];va=np.flatnonzero(t==valyr)
     # Production validation is the latest completed season; refit includes it.
     # Prior rolling metrics remain separate, never describe validation as untouched test.
     # Build current forecast inputs with both feature representations.
@@ -126,25 +155,16 @@ def run(year):
     fs=np.stack([snap[i][0] for i in ids]);fx=np.stack([snap[i][1] for i in ids])
     fs0=np.stack([old[i][0] for i in ids]);fx0=np.stack([old[i][1] for i in ids])
     fb=np.stack([old[i][2] for i in ids])
-    # Fit the original GRU on the chronological training subset to obtain validation outputs.
-    base,bs,ep=m.fit(s0,x0,y4,tr,va)
-    valid={"existing_gru":m.predict(base,bs,s0[va],x0[va]),"historical":b[va]}
-    # Refit the original comparison network on all completed target seasons at its chosen epoch.
-    base,bs,_=m.fit(s0,x0,y4,past,epochs=ep)
-    future={"existing_gru":m.predict(base,bs,fs0,fx0),"historical":fb}
-    epochs={"existing_gru":ep}
-    # Repeat for all nine candidate specifications. Each has its own trained parameters,
-    # feature selection, preprocessing and validation-selected training duration.
-    for label,spec in a.SPECS.items():
-        # Apply the same feature family to historical training inputs and future inputs.
-        ss,xx=a.subset(s,x,spec[0]);sf,xf=a.subset(fs,fx,spec[0])
-        net,sc,n=a.fit(ss,xx,y,bscore,pos,t,tr,va,spec)
-        # Save validation predictions before refitting so they can be used for method selection.
-        valid[label]=a.infer(net,sc,ss[va],xx[va])
-        # Refit with all eligible labels, then predict the upcoming season from its input snapshot.
-        net,sc,_=a.fit(ss,xx,y,bscore,pos,t,past,None,spec,epochs=n)
-        future[label]=a.infer(net,sc,sf,xf);epochs[label]=n
-        print("Production candidate fitted:",label,n,flush=True)
+    valid,future,epochs=fit_fold(arrays,valyr,(fs,fx,fs0,fx0,fb))
+    # Optional feeds must never prevent the original forecast from publishing.
+    try:
+        report,trial=free_data.upgrade(m,a,arrays,year,cutoff,ids,fp,fs,fx,fit_fold,select_position,OPT)
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        report,trial={"enabled":[],"error":str(exc)[:250]},None
+        print("Tracking skipped:",exc,flush=True)
+    data["tracking"]=report
     choices={}
     # Choose a model or blend separately for quarterbacks, running backs and wide receivers.
     for k in OPT:
@@ -152,11 +172,15 @@ def run(year):
         if not vi.any() or not fi.any():raise ValueError("Missing position")
         vv={l:v[vi] for l,v in valid.items()};tt={l:v[fi] for l,v in future.items()}
         rates,info=select_position(vv,tt,actual[va][vi],y4[va][vi],k)
+        if k in report["enabled"]:
+            rates=.75*rates+.25*trial[fi]
+            info["tracking_weight"]=.25
         choices[k]=info
         # Maintain alignment between output vectors and current roster records.
         for p,rate in zip([rows[i] for i in np.flatnonzero(fi)],rates):
             apply_rate(p,rate,g,year)
             p["model"]="Optimized: "+info["selected_method"].replace("_"," ")
+            if k in report["enabled"]:p["model"]+=" + tracking"
         print("Production selection",k,json.dumps(info),flush=True)
     # An integration invariant: the hybrid must not modify any original TE or D/ST record.
     assert untouched=={p["id"]:json.dumps(p,sort_keys=True) for p in data["players"] if p["position"] not in OPT}
@@ -180,6 +204,7 @@ def run(year):
                     print("Etienne final audit:",p["name"],p["team"],"reception_format",reception,"custom_passing",custom,"rank",rank,"PPG",round(score(p),3),flush=True)
     for p in data["unranked"]:
         if m.roster_name_key(p["name"],True)=="travisetienne":print("Etienne still unranked:",json.dumps(p),flush=True)
+    free_data.market(m,data,year)
     data["updated"]=m.NOW.isoformat()
     # Serialize to a temporary file and replace the output only after successful writing.
     # The GitHub Actions workflow publishes the website only if the build succeeds.
