@@ -16,6 +16,13 @@ class TestOpportunity(unittest.TestCase):
         plays.loc[0,"two_point_attempt"]=1
         self.assertEqual(o.red_zone(plays,1).at["r","receiver_red"],1)
 
+    def test_bye_and_trade_snapshots(self):
+        roster=pd.DataFrame(dict(team=["A","A","A","B","B","B","C","D"],
+             gsis_id=["a","a","moved","b","moved","future","old","d"],
+             week=[13,13,13,14,14,15,8,14]))
+        selected=o.latest_rosters(roster,14).set_index("gsis_id")
+        self.assertEqual(selected.team.to_dict(),{"a":"A","b":"B","moved":"B","d":"D"})
+
     def test_vacancies_follow_team(self):
         stats=pd.DataFrame(dict(team=["A","A","B"],player_id=["one","two","two"],
             targets=[4,8,9],attempts=[12,0,9],carries=[7,3,4],week=[1,1,2]))
