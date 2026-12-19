@@ -158,13 +158,27 @@ def run(year):
     valid,future,epochs=fit_fold(arrays,valyr,(fs,fx,fs0,fx0,fb))
     # Optional feeds must never prevent the original forecast from publishing.
     try:
-        report,trial=free_data.upgrade(m,a,arrays,year,cutoff,ids,fp,fs,fx,fit_fold,select_position,OPT)
+        reference={}
+        report,trial=free_data.upgrade(m,a,arrays,year,cutoff,ids,fp,fs,fx,fit_fold,select_position,OPT,reference)
     except Exception as exc:
         import traceback
         traceback.print_exc()
         report,trial={"enabled":[],"error":str(exc)[:250]},None
         print("Tracking skipped:",exc,flush=True)
     data["tracking"]=report
+    # A failed optional source leaves the already validated projections intact.
+    additions={}
+    if "folds" in report:
+        try:
+            import opportunity
+            data["opportunity"],additions=opportunity.experiment(
+                m,a,arrays,h,year,cutoff,reference,report["enabled"],rows,snap,data["players"])
+            data["sources"].append("nflverse snap counts, weekly rosters, birthdays and play-by-play")
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            print("Opportunity comparison skipped",exc,flush=True)
+            data["opportunity"]={"error":"Comparison unavailable. Previous models retained."}
     choices={}
     # Choose a model or blend separately for quarterbacks, running backs and wide receivers.
     for k in OPT:
@@ -178,9 +192,13 @@ def run(year):
         choices[k]=info
         # Maintain alignment between output vectors and current roster records.
         for p,rate in zip([rows[i] for i in np.flatnonzero(fi)],rates):
+            if p["id"] in additions:
+                rate=.75*rate+.25*additions[p["id"]]
+                info["opportunity_method"]=data["opportunity"]["selected"][k]
             apply_rate(p,rate,g,year)
             p["model"]="Optimized: "+info["selected_method"].replace("_"," ")
             if k in report["enabled"]:p["model"]+=" + tracking"
+            if p["id"] in additions:p["model"]+=" + "+info["opportunity_method"]
         print("Production selection",k,json.dumps(info),flush=True)
     # An integration invariant: the hybrid must not modify any original TE or D/ST record.
     assert untouched=={p["id"]:json.dumps(p,sort_keys=True) for p in data["players"] if p["position"] not in OPT}
