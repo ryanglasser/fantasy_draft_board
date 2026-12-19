@@ -21,7 +21,8 @@ def fetch_table(m, path, columns=None):
 def red_zone(plays, cutoff):
     # Remove nullified plays. Count a target even if the receiver didn't catch it.
     plays = plays[plays.season_type.eq("REG") & plays.week.between(1,cutoff) &
-                  plays.yardline_100.between(1,20) & plays.no_play.eq(0)]
+                  plays.yardline_100.between(1,20) & plays.play_type.isin(["run","pass"]) &
+                  plays.two_point_attempt.fillna(0).eq(0)]
     counts = {}
     for role in ("receiver","rusher","passer"):
         key = role+"_player_id"
@@ -76,7 +77,7 @@ def history(m,h,cutoff):
         snap = pd.DataFrame({"share":participation.offense_pct.mean(),
                              "recent_share":played.groupby("pid").tail(4).groupby("pid").offense_pct.mean(),
                              "snaps":participation.offense_snaps.mean()})
-        columns = ["season_type","week","yardline_100","no_play","receiver_player_id","rusher_player_id","passer_player_id"]
+        columns = ["season_type","week","yardline_100","play_type","two_point_attempt","receiver_player_id","rusher_player_id","passer_player_id"]
         rz = red_zone(fetch_table(m,f"pbp/play_by_play_{yr}",columns),cutoff)
         last = games.sort_values("week").drop_duplicates("player_id",keep="last").set_index("player_id").team
         team = roster.set_index("gsis_id").team.combine_first(last)
