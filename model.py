@@ -6,6 +6,7 @@
 import argparse, io, json, os, copy
 from datetime import datetime, timezone
 from pathlib import Path
+from functools import lru_cache
 # NumPy stores numerical arrays, pandas organizes tabular NFL data, requests downloads data,
 # and PyTorch provides neural network layers, automatic differentiation and optimizers.
 import numpy as np
@@ -79,8 +80,7 @@ def stats(year):
     d["player_id"] = d.player_id.astype(str)
     return d[["player_id","position","season","week","team","game_id","display_name"]+STATS]
 
-# The schedule supplies actual game IDs and completed-game status. It is also used
-# for determining the denominator of per-scheduled-game fantasy projections.
+# The schedule supplies completed games and byes.
 def schedule():
     g = pd.read_csv(io.BytesIO(fetch(BASE+"schedules/games.csv").content))
     g = g[g.game_type.eq("REG")].copy()
@@ -104,14 +104,58 @@ def complete_week(g, year):
 def full_season(g, year):
     return complete_week(g,year) >= (18 if year>=2021 else 17)
 
-def avg_team_games(g, year, cutoff):
-    # Two team appearances per completed game, across the 32 clubs.
-    return max(1., len(g[g.season.eq(year)&g.week.le(cutoff)&g.finished])*2/32)
+@lru_cache(maxsize=1)
+def player_directory():
+    return pd.read_parquet(io.BytesIO(fetch(BASE+"players/players.parquet").content))
+
+
+@lru_cache(maxsize=None)
+def offensive_snaps(year):
+    # A player can play without touching the ball. Count those appearances
+    # even if the weekly scoring feed omits the corresponding zero line.
+    ids = player_directory().dropna(subset=["gsis_id","pfr_id"]).drop_duplicates("pfr_id",keep=False)
+    frame = pd.read_parquet(io.BytesIO(fetch(BASE+f"snap_counts/snap_counts_{year}.parquet").content))
+    frame = frame[frame.game_type.eq("REG") & frame.offense_snaps.gt(0)].copy()
+    frame["pid"] = frame.pfr_player_id.map(ids.set_index("pfr_id").gsis_id)
+    frame["team"] = frame.team.map(team)
+    return frame.dropna(subset=["pid"])
+
+
+def played_rows(stats,snaps):
+    # Never infer participation from a team schedule, roster or injury tag.
+    # Recorded offensive stats can establish an appearance when snap IDs are missing.
+    keys = ["player_id","week"]
+    seen = snaps.rename(columns={"pid":"player_id","player":"display_name"})
+    seen = seen[seen.position.isin(POS)].drop_duplicates(keys)
+    appearances = pd.MultiIndex.from_frame(seen[keys])
+    stat_keys = pd.MultiIndex.from_frame(stats[keys])
+    counts = stats[STATS].fillna(0).ne(0).any(axis=1)
+    keep = stats[counts | stat_keys.isin(appearances)]
+    extra = seen[~appearances.isin(stat_keys)][keys+["display_name","team","position"]]
+    teams = stats[["season","week","team","game_id"]].drop_duplicates()
+    extra = extra.merge(teams,on=["week","team"],how="inner",validate="many_to_one")
+    extra[STATS] = 0.
+    return pd.concat([keep,extra],ignore_index=True)
+
+
+def per_game(stats,year,cols):
+    # A season without appearances supplies no label at all.
+    return stats[stats.season.eq(year)].groupby("player_id")[cols].mean()
+
+
+def recent_games(a,cols):
+    # Use the last eight appearances, ignoring calendar gaps. For a short
+    # history extend the earliest observation instead of adding zero games.
+    recent = a[cols].tail(8).to_numpy(dtype=np.float32)
+    seq = np.ones((8,len(cols)+1),dtype=np.float32)
+    seq[:,:-1] = np.pad(recent,((8-len(recent),0),(0,0)),mode="edge")
+    return seq
+
 
 # FEATURE ENGINEERING: Derive information from raw measurements. Grouping by season,
 # week and team gives each player's team's total usage for that game.
 def enrich(d):
-    d = d.copy()
+    d = pd.concat([played_rows(group,offensive_snaps(int(yr))) for yr,group in d.groupby("season")],ignore_index=True)
     totals = d.groupby(["season","week","team"])[["targets","carries","attempts"]].transform("sum")
     for col, numerator, denominator in [
         ("target_share",d.targets,totals.targets),("carry_share",d.carries,totals.carries),
@@ -130,36 +174,19 @@ def snapshot(h, year, cutoff, g):
     """Only games known before target season; include older history after injury."""
     prev = year-1
     d = h[(h.season.eq(prev)&h.week.le(cutoff)) | h.season.eq(prev-1)]
-    pden = avg_team_games(g,prev,cutoff)
-    oden = avg_team_games(g,prev-1,18)
     out = {}
     for pid,a in d.groupby("player_id",sort=False):
         a = a.sort_values(["season","week"])
         p = a[a.season.eq(prev)]
         o = a[a.season.eq(prev-1)]
-        # The GRU sees the most recent eight recorded games in chronological order.
-        # A short history is left-padded; the additional feature channel marks real rows.
-        # The mask is an input feature, not a PyTorch packed-sequence operation.
-        recent = a[FEATS].tail(8).to_numpy(dtype=np.float32)
-        seq = np.zeros((8,len(FEATS)+1),dtype=np.float32)
-        seq[-len(recent):,:-1]=recent
-        seq[-len(recent):,-1]=1
+        seq = recent_games(a,FEATS)
         pos = a.position.iloc[-1]
-        # Divide season totals by average scheduled team games rather than individual
-        # appearances. A forecast therefore represents expected production per team game,
-        # including the effect of historical missed time.
-        pp = p[TARGETS].sum().to_numpy()/pden
-        op = o[TARGETS].sum().to_numpy()/oden
-        # Context explicitly includes opportunity, usage trends, availability and position.
-        # The static vector concatenates longer-term averages, recent three/eight-game
-        # means, appearance information and a one-hot position vector (one 1, other 0s).
-        # The original pipeline uses sums for both seasons even when a season is absent;
-        # accuracy_research.py introduces explicit missing-season treatment.
-        context = np.r_[p[FEATS].sum().to_numpy()/pden,
-                       o[FEATS].sum().to_numpy()/oden,
-                       a[FEATS].tail(3).mean().to_numpy(),
-                       a[FEATS].tail(8).mean().to_numpy(),
-                       len(p)/pden,len(o)/oden,len(a),
+        # Reuse the observed season if one entire season is missing.
+        if p.empty:p=o
+        if o.empty:o=p
+        pp = p[TARGETS].mean().to_numpy()
+        context = np.r_[p[FEATS].mean().to_numpy(),o[FEATS].mean().to_numpy(),
+                       a[FEATS].tail(3).mean().to_numpy(),a[FEATS].tail(8).mean().to_numpy(),
                        [float(pos==v) for v in POS]]
         # A simple comparison model: reuse the previous season's observed rate.
         # A learned model is only useful if it can compete with such a baseline.
@@ -174,14 +201,10 @@ def dataset(h,g,years,cutoff):
     for year in years:
         old_cut = min(cutoff,18 if year-1>=2021 else 17)
         snap = snapshot(h,year,old_cut,g)
-        # Group target-year game rows by player ID to get realized season totals.
-        actual = h[h.season.eq(year)].groupby("player_id")[TARGETS].sum()
-        denom = 17 if year>=2021 else 16
-        # Keep players who stop appearing: missing target-season stats are zero.
+        actual = per_game(h,year,TARGETS)
         for pid,(seq,ctx,base,pos) in snap.items():
-            # This original pipeline treats a player with no target-season statistics as zero.
-            # The newer research panel checks roster membership before assigning that label.
-            target = actual.loc[pid].to_numpy()/denom if pid in actual.index else np.zeros(len(TARGETS))
+            if pid not in actual.index:continue
+            target = actual.loc[pid].to_numpy()
             s.append(seq);x.append(ctx);b.append(base);y.append(target);p.append(pos);t.append(year)
     # Convert lists into arrays so rows can be indexed by training, validation or test year.
     # s = sequences, x = context, b = baseline, y = labels, p = position, t = target year.
@@ -210,7 +233,7 @@ class DraftGRU(nn.Module):
         return self.head(torch.cat([self.encoder(s)[1][-1],x],dim=1))
 
 # PREPROCESSING: Standardization subtracts a training-set mean and divides by a
-# training-set standard deviation. Only actual game rows estimate sequence statistics.
+# training-set standard deviation. Repeated edge values keep short histories free of zero padding.
 # A small standard-deviation floor avoids dividing by zero for constant features.
 def scalers(s,x):
     a = s[:,:,:-1][s[:,:,-1]>0]
@@ -366,7 +389,7 @@ def roster(h, previous):
             feeds.append((source,d.to_dict("records")))
         except Exception as e:print(f"Roster warning {source}: {e}")
     try:
-        d=pd.read_parquet(io.BytesIO(fetch(BASE+"players/players.parquet").content))
+        d=player_directory()
         cross_records=d.to_dict("records")
     except Exception as e:
         print(f"Player crosswalk warning: {e}");cross_records=[]
@@ -615,6 +638,7 @@ def run(year):
     # This final fitted model is used for forecasts, not to revise the earlier test score.
     net,sc,_=fit(s,x,y,np.arange(len(y)),epochs=epochs)
     snap=snapshot(h,year,cutoff,g)
+    appearances=h[h.season.eq(previous)&h.week.le(cutoff)].groupby("player_id").size()
     players=[]; unranked=[]
     roster_records=roster(h,previous)
     notable_backups(h,roster_records,previous,cutoff)
@@ -639,13 +663,13 @@ def run(year):
         weekly=weekly_schedule(g,year,r["team"],per_game)
         players.append(dict(r,model=method,per_game=per_game,total=total,weekly=weekly,
                             passing_yards=round(float(rate[2]),4),passing_tds=round(float(rate[3]),4),
-                            history_games=int(seq[:,-1].sum())))
+                            history_games=int(appearances.get(pid,0))))
     if len(players)<100: raise ValueError(f"Too few rostered players matched to historical data: {len(players)} ranked, {len(unranked)} unranked")
     players.extend(defenses(g,year,cutoff))
     # The output includes forecast components, model metadata and evaluation metrics.
     # The browser reads these values to adjust scoring and calculate draft recommendations.
     data={"schema":2,"season":year,"updated":NOW.isoformat(),"prior_cutoff_week":cutoff,
-          "prior_season":previous,"games":17,"validation_season":val_year,
+          "scoring_basis":"per_appearance","prior_season":previous,"games":17,"validation_season":val_year,
           "test_season":test_year,"epochs":epochs,"metrics":metrics,
           "players":players,"unranked":unranked,"team_qbs":team_qbs,
           "schedule_available":any(v["weekly"] is not None for v in players),
