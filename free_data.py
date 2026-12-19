@@ -1,5 +1,6 @@
 """Optional free sources. No accounts, credentials, subscriptions or paid fallbacks."""
 import io
+import re
 import json
 import numpy as np
 import pandas as pd
@@ -128,7 +129,13 @@ def upgrade(m,a,arrays,year,cutoff,ids,fp,fs,fx,fit_fold,select,positions):
 
 def match_adp(m,players,payload,year,teams):
     meta = payload.get("meta",{})
-    if int(meta.get("year",year))!=year or int(meta.get("teams",teams))!=teams:
+    # Some responses have no explicit season. In that case require a dated
+    # draft sample so an endpoint returning last year's data cannot slip in.
+    sample = re.search(r"\b20[0-9]{2}\b", str(meta.get("end_date","")))
+    returned_year = meta.get("year",sample.group() if sample else 0)
+    if int(returned_year)!=year or int(meta.get("teams",teams))!=teams:
+        return {}
+    if sample and int(sample.group())!=year:
         return {}
     index = {}
     for p in players:
@@ -150,14 +157,16 @@ def match_adp(m,players,payload,year,teams):
 def market(m,data,year):
     # Only request the board's season, never substitute last year's draft.
     # The provider updates daily. One request per format for 12-team leagues.
-    if year > m.NOW.year:
-        print("FFC: waiting for the forecast calendar year",year,flush=True)
-        return
     data["ffc"] = {}
     for mode,slug in enumerate(["standard","half-ppr","ppr"]):
         try:
             url = f"https://fantasyfootballcalculator.com/api/v1/adp/{slug}?teams=12&year={year}"
             payload = m.fetch(url).json()
+            meta = payload.get("meta",{})
+            if meta.get("type",slug) != slug:
+                print("FFC: mismatched format",slug,meta.get("type"))
+                continue
+            print("FFC sample",slug,meta.get("year"),meta.get("end_date"),flush=True)
             picks = match_adp(m,data["players"],payload,year,12)
             if picks:
                 data["ffc"][str(mode)] = {"season":year,"teams":12,"adp":picks}
