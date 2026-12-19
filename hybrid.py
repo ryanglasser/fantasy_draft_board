@@ -173,11 +173,17 @@ def run(year):
             import opportunity
             data["opportunity"],additions=opportunity.experiment(
                 m,a,arrays,h,year,cutoff,reference,report["enabled"],rows,snap,data["players"])
+            for position,method in data["opportunity"]["selected"].items():
+                folds=data["opportunity"]["folds"][position]
+                for label in dict.fromkeys(["Baseline",method]):
+                    average=np.mean([scores[label] for scores in folds.values()],axis=0)
+                    print("Opportunity MAE",position,label,average.tolist(),flush=True)
             data["sources"].append("nflverse snap counts, weekly rosters, birthdays and play-by-play")
         except Exception as exc:
             import traceback
             traceback.print_exc()
-            print("Opportunity comparison skipped",exc,flush=True)
+            additions={}
+            print("::warning::Opportunity comparison skipped",str(exc)[:200],flush=True)
             data["opportunity"]={"error":"Comparison unavailable. Previous models retained."}
     choices={}
     # Choose a model or blend separately for quarterbacks, running backs and wide receivers.
