@@ -15,18 +15,6 @@ import accuracy_ablation as a
 # Only QB, RB and WR are replaced by the optimized selection policy.
 # TE and D/ST remain outputs of the original production pipeline.
 OPT=("QB","RB","WR")
-# Verified rolling 2022–25 out-of-sample results from run 49429861257.
-# These describe the selection POLICY, not a fixed architecture or a 2027 forecast.
-# These numbers are a stored reference report, not training labels or live model
-# performance. They let the website distinguish historical test results from today's
-# validation-based choices.
-REFERENCE={
-    "QB":{"existing_mae":4.8186,"optimized_mae":4.5348,"existing_top_mae":9.7043,"optimized_top_mae":9.2464,"existing_custom_ppr_mae":6.3618,"optimized_custom_ppr_mae":6.0264},
-    "RB":{"existing_mae":2.2157,"optimized_mae":2.1941,"existing_top_mae":3.5501,"optimized_top_mae":3.4766,"existing_custom_ppr_mae":2.4247,"optimized_custom_ppr_mae":2.4037},
-    "WR":{"existing_mae":1.8075,"optimized_mae":1.7396,"existing_top_mae":3.6562,"optimized_top_mae":3.5120,"existing_custom_ppr_mae":2.1716,"optimized_custom_ppr_mae":2.0910},
-    "TE":{"existing_mae":1.2664,"optimized_mae":1.2802,"existing_top_mae":2.5879,"optimized_top_mae":2.7187,"existing_custom_ppr_mae":1.5486,"optimized_custom_ppr_mae":1.5588}
-}
-
 # ENSEMBLE: Inputs are dictionaries of candidate predictions (vv = validation;
 # tt = future), validation scoring labels yy, four-component labels y4v, and position k.
 def select_position(vv,tt,yy,y4v,k):
@@ -210,11 +198,10 @@ def run(year):
     assert untouched=={p["id"]:json.dumps(p,sort_keys=True) for p in data["players"] if p["position"] not in OPT}
     if len([p for p in data["players"] if p["position"]=="DST"])!=32:raise ValueError("Defense count changed")
     # Attach current model-selection metadata and the separate rolling backtest reference.
-    data["hybrid"]={"version":"validated-hybrid-v1","validation_season":valyr,
+    data["hybrid"]={"version":"per-appearance-v2","validation_season":valyr,
         "training_target_seasons":years,"epochs":epochs,"choices":choices,"external_weight":0.,
-        "reference_years":[2022,2023,2024,2025],"reference_run":49429861257,
-        "reference_metrics":REFERENCE,"coverage":coverage,
-        "note":"Reference results are historical out-of-sample averages for the selection policy; latest validation chooses today's models. TE/DST retain the original pipeline."}
+        "coverage":coverage,
+        "note":"Offensive predictions and tests are per game played. Totals assume 17 appearances."}
     data["sources"].append("nflverse advanced player and historical team usage statistics")
     # Audit actual final draft-board rank using all six scoring formats.
     for p in data["players"]:
@@ -241,7 +228,7 @@ def run(year):
 def self_test():
     import unittest
     m.self_test();a.self_test()
-    tests = unittest.defaultTestLoader.loadTestsFromNames(["test_opportunity","test_free_data"])
+    tests = unittest.defaultTestLoader.loadTestsFromNames(["test_opportunity","test_free_data","test_appearances"])
     if not unittest.TextTestRunner().run(tests).wasSuccessful():
         raise AssertionError("Forecast input checks failed")
     v=np.array([[12.,2.,200.,1.],[8.,1.,100.,.5]],dtype=np.float32)
