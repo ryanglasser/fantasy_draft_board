@@ -8,11 +8,13 @@ import opportunity as o
 class TestOpportunity(unittest.TestCase):
     def test_red_zone(self):
         plays=pd.DataFrame(dict(week=[1,1,1,1,3,1],season_type=["REG"]*5+["POST"],
-            yardline_100=[5,20,21,2,1,1],no_play=[0,0,0,1,0,0],
+            yardline_100=[5,20,21,2,1,1],play_type=["pass"]*3+["no_play","pass","pass"],two_point_attempt=[0]*6,
             receiver_player_id=["r"]*6,passer_player_id=["q"]*6,rusher_player_id=[None]*6))
         out=o.red_zone(plays,1)
         self.assertEqual(out.at["r","receiver_red"],2)
         self.assertEqual(out.at["q","passer_five"],1)
+        plays.loc[0,"two_point_attempt"]=1
+        self.assertEqual(o.red_zone(plays,1).at["r","receiver_red"],1)
 
     def test_vacancies_follow_team(self):
         stats=pd.DataFrame(dict(team=["A","A","B"],player_id=["one","two","two"],
