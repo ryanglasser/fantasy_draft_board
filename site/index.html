@@ -201,8 +201,44 @@ function renderUnranked(chart){
     u.append(entry);
   });
 }
+// Keep this comparison separate from the earlier tracking/QBR experiment.
+function showOpportunity(metrics,report){
+  if(!report)return;
+  metrics.append(node("h3","Projection model comparison · 2022–2025"));
+  if(!report.folds){
+    metrics.append(node("p","Comparison unavailable for this build. Previous projections retained."));
+    return;
+  }
+  metrics.append(node("p","Each season used only earlier seasons for training. The baseline includes any approved Next Gen Stats and QBR adjustments. Each alternative contributes 25% to the forecast. Lower mean absolute error (MAE) in points per game is better."));
+  const table=node("table"),head=node("tr");
+  for(const label of ["Position","Selected method","Baseline MAE","Selected MAE","Baseline top MAE","Selected top MAE","Seasons improved"])head.append(node("th",label));
+  table.append(head);
+  const detail=node("details");
+  detail.append(node("summary","Compare every method by position"));
+  detail.append(node("p","Usage adds snap counts, red-zone and goal-line chances, age and opportunities left by departing teammates. The Factors model predicts participation, workload and efficiency separately. Budget also limits team volume. Combined averages the usage versions of the Transformer, temporal convolutional network (TCN), boosted trees and budget model."));
+  for(const [position,years] of Object.entries(report.folds)){
+    const selected=report.selected[position],folds=Object.values(years);
+    const mean=(name,index)=>folds.reduce((sum,fold)=>sum+fold[name][index],0)/folds.length;
+    const wins=name=>folds.filter(fold=>fold[name][0]<fold.Baseline[0]).length;
+    const row=node("tr");
+    for(const value of [position,selected,mean("Baseline",0).toFixed(3),mean(selected,0).toFixed(3),mean("Baseline",1).toFixed(3),mean(selected,1).toFixed(3),selected==="Baseline"?"—":wins(selected)+" / "+folds.length])row.append(node("td",value));
+    table.append(row);
+    const comparison=node("table"),header=node("tr");
+    for(const label of [position+" model","Overall MAE","Top MAE",...Object.keys(years)])header.append(node("th",label));
+    comparison.append(header);
+    for(const name of Object.keys(folds[0]).sort((a,b)=>mean(a,0)-mean(b,0))){
+      const line=node("tr");
+      for(const value of [name===selected?name+" ✓":name,mean(name,0).toFixed(3),mean(name,1).toFixed(3),...folds.map(y=>y[name][0].toFixed(3))])line.append(node("td",value));
+      comparison.append(line);
+    }
+    detail.append(comparison);
+  }
+  metrics.append(table,node("p","Overall MAE covers six scoring formats. Top MAE uses the baseline’s top 32 QBs, 80 RBs and 80 WRs with custom full PPR. To qualify, both averages must improve and overall error must fall in at least three seasons. These results were used to select models. Future performance may differ."),detail);
+}
+
 function details(){const metrics=$("metrics");metrics.replaceChildren(node("p","Original TE/D/ST pipeline (offensive controls): validation "+data.validation_season+" · Historical test: "+data.test_season+" · Selected training epochs: "+data.epochs+" (max 100). MAE in expected points per scheduled game, averaged across reception formats and standard/custom passing rules. D/ST uses a separate historical estimator, not the GRU."));
 const t=node("table"),h=node("tr");["Position","Selected","Test GRU MAE","Test baseline MAE","Test selected MAE"].forEach(x=>h.append(node("th",x)));t.append(h);for(const p of positions.filter(p=>p!=="DST")){const v=data.metrics[p],r=node("tr");[p,v.model,v.test_gru_mae,v.test_baseline_mae,v.test_selected_mae].forEach(x=>r.append(node("td",x)));t.append(r)}metrics.append(t);if(data.hybrid){const hy=data.hybrid;metrics.append(node("h3","Optimized QB / RB / WR · rolling 2022–2025 evaluation"));metrics.append(node("p","The original table above describes the original offensive model, not the new hybrid. The following are historical out-of-sample policy results. Today's selection uses "+hy.validation_season+" for validation, then refits on all completed seasons. No expert projections are blended in. TE and D/ST unchanged."));const ht=node("table"),hh=node("tr");["Position","Today's selection","Old MAE","Optimized MAE","Old top-N MAE","Optimized top-N MAE"].forEach(x=>hh.append(node("th",x)));ht.append(hh);for(const k of ["QB","RB","WR","TE"]){const v=hy.reference_metrics[k],row=node("tr");const c=hy.choices[k];[k,c?c.selected_method.replaceAll("_"," "):"Original retained",v.existing_mae.toFixed(3),v.optimized_mae.toFixed(3),v.existing_top_mae.toFixed(3),v.optimized_top_mae.toFixed(3)].forEach(x=>row.append(node("td",x)));ht.append(row)}metrics.append(ht);}
+showOpportunity(metrics,data.opportunity);
 const report=data.tracking;
 if(report){
   metrics.append(node("h3","Next Gen Stats and ESPN Total QBR · 2022–2025"));
