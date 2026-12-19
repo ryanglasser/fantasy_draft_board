@@ -11,7 +11,7 @@ VOLUME = ["targets", "carries", "attempts"]
 # Expected workload per game in which a player participates, followed by
 # catch rate, yardage and touchdown rates. Separate scales keep yards from
 # dominating the loss.
-SCALE = np.array([1, 9, 18, 35, 1, 9, 5, 9, .1, .1, .1, .06, 3], np.float32)
+SCALE = np.array([9, 18, 35, 1, 9, 5, 9, .1, .1, .1, .06, 3], np.float32)
 
 
 def fetch_table(m, path, columns=None):
@@ -54,11 +54,9 @@ def team_context(stats, roster):
 
 
 def history(m,h,cutoff):
-    people = fetch_table(m,"players/players",["gsis_id","pfr_id","birth_date"])
-    people = people.dropna(subset=["gsis_id"]).drop_duplicates("gsis_id")
+    people = m.player_directory().dropna(subset=["gsis_id"]).drop_duplicates("gsis_id")
     born = pd.to_datetime(people.set_index("gsis_id").birth_date,errors="coerce",utc=True)
-    cross = people.dropna(subset=["pfr_id"]).drop_duplicates("pfr_id",keep=False).set_index("pfr_id").gsis_id
-    context,active = {},{}
+    context = {}
     for season,all_games in h[h.season.ge(2017)].groupby("season"):
         yr = int(season)
         games = all_games[all_games.week.le(cutoff)]
@@ -75,13 +73,7 @@ def history(m,h,cutoff):
         # Missing teams must not be interpreted as losing every player.
         vacated.loc[known<35,:] = np.nan
         print("Teams with roster coverage",yr,int((known>=35).sum()),flush=True)
-        snaps = fetch_table(m,f"snap_counts/snap_counts_{yr}")
-        snaps = snaps[snaps.game_type.eq("REG") & snaps.offense_snaps.gt(0)].copy()
-        snaps["pid"] = snaps.pfr_player_id.map(cross)
-        # Full-season games with offensive snaps are labels only. Count each
-        # player-week once even when sources overlap. Zero stat lines count.
-        observed = all_games[["player_id","week"]].rename(columns={"player_id":"pid"})
-        active[yr] = pd.concat([observed,snaps[["pid","week"]]]).groupby("pid").week.nunique()
+        snaps = m.offensive_snaps(yr)
         played = snaps[snaps.week.le(cutoff)].sort_values("week")
         participation = played.groupby("pid")
         if participation.ngroups<100:
@@ -91,12 +83,14 @@ def history(m,h,cutoff):
                              "snaps":participation.offense_snaps.mean()})
         columns = ["season_type","week","yardline_100","play_type","two_point_attempt","receiver_player_id","rusher_player_id","passer_player_id"]
         rz = red_zone(fetch_table(m,f"pbp/play_by_play_{yr}",columns),cutoff)
+        # Use a rate per appearance, including games with no red-zone chances.
+        rz = rz.fillna(0).div(games.groupby("player_id").size().reindex(rz.index),axis=0)
         last = games.sort_values("week").drop_duplicates("player_id",keep="last").set_index("player_id").team
         team = roster.set_index("gsis_id").team.combine_first(last)
         age = (pd.Timestamp(f"{yr+1}-09-01",tz="UTC")-born).dt.days/365.25
         context[yr] = team,volume,vacated,age,snap,rz
         print("Opportunity inputs",yr,len(snap),len(rz),len(roster),flush=True)
-    return context,active
+    return context
 
 
 def inputs(context,t,ids,live=None):
@@ -113,19 +107,14 @@ def inputs(context,t,ids,live=None):
     return np.asarray(rows,np.float32),np.array(teams),np.asarray(caps,float)
 
 
-def factor_targets(y,t,pid,active):
-    # y is per scheduled game. Recover usage when active and model separately
-    # the fraction of the schedule in which the player participates.
-    availability = np.array([active[yr].get(i,0)/(17 if yr>=2021 else 16)
-                             for yr,i in zip(t,pid)]).clip(0,1)
+def factor_targets(y):
+    # Targets already describe one game played. Learn touches and efficiency
+    # directly, with no predicted games-played fraction or availability weight.
     volume = y[:,[4,5,6]]
     rates = y[:,[1,2,8,9,3,10,11,12]]
     denominators = y[:,[4,6,5,4,6,5,4,6]]
-    factors = np.column_stack([availability,volume/np.maximum(availability[:,None],.001),
-                               rates/np.maximum(denominators,.001),y[:,0]])
-    weights = np.column_stack([np.ones(len(y)),np.repeat((availability>0)[:,None],3,1),
-                               np.minimum(1,denominators*2),np.ones(len(y))])
-    # Rare one-play outliers should have limited leverage on the loss.
+    factors = np.column_stack([volume,rates/np.maximum(denominators,.001),y[:,0]])
+    weights = np.column_stack([np.ones_like(volume),np.minimum(1,denominators*2),np.ones(len(y))])
     return (factors/SCALE).clip(-4,4).astype("float32"),weights.astype("float32")
 
 
@@ -143,16 +132,16 @@ def budget(volume,teams,caps):
 
 def compose(factors,teams=None,caps=None):
     f = factors*SCALE
-    volume = f[:,1:4].clip(0)*f[:,0:1].clip(0,1)
+    volume = f[:,:3].clip(0)
     if teams is not None:
         volume = budget(volume,teams,caps)
     targets,carries,attempts = volume.T
-    rec = targets*f[:,4].clip(0,1)
-    yards = attempts*f[:,5].clip(0)
-    td = attempts*f[:,8].clip(0,1)
-    standard = (f[:,12]+.04*yards+4*td-2*attempts*f[:,11].clip(0,1)
-                +.1*(carries*f[:,6]+targets*f[:,7])
-                +6*(carries*f[:,9]+targets*f[:,10]))
+    catch,ypa,ypc,ypt,pass_td,rush_td,rec_td,interception,residual = f[:,3:].T
+    rec = targets*catch.clip(0,1)
+    yards = attempts*ypa.clip(0)
+    td = attempts*pass_td.clip(0,1)
+    standard = (residual+.04*yards+4*td-2*attempts*interception.clip(0,1)
+                +.1*(carries*ypc+targets*ypt)+6*(carries*rush_td+targets*rec_td))
     return np.column_stack([standard,rec,yards,td])
 
 
@@ -204,7 +193,7 @@ def neural(kind,s,x,target,weights,train,fs,fx):
                 state = self.encoder(z)[0][:,-1]
             out = self.head(torch.cat([state,ctx],1))
             if kind=="Factors":
-                return torch.cat([out[:,:1].sigmoid(),nn.functional.softplus(out[:,1:12]),out[:,12:]],1)
+                return torch.cat([nn.functional.softplus(out[:,:-1]),out[:,-1:]],1)
             return nn.functional.softplus(out)
 
     # Every normalization statistic and gradient comes only from earlier seasons.
@@ -230,7 +219,7 @@ def neural(kind,s,x,target,weights,train,fs,fx):
         return model(*r.tensorize(fs,fx,sc)).numpy()
 
 
-def challengers(m,r,arrays,extra,active,year,fs,fx,fcontext):
+def challengers(m,r,arrays,extra,year,fs,fx,fcontext):
     s,x,_,_,_,y,pos,t,pid,_ = arrays
     train = np.flatnonzero(t<year)
     raw = r.four(y)
@@ -245,7 +234,7 @@ def challengers(m,r,arrays,extra,active,year,fs,fx,fcontext):
         for kind in ("GRU","Transformer","TCN"):
             out[kind+suffix] = neural(kind,s,ctx,target,weights,train,fs,test)*m.SCALE
         out["Trees"+suffix] = trees(ctx,raw,train,test)
-    fact,wt = factor_targets(y,t,pid,active)
+    fact,wt = factor_targets(y)
     for suffix,ctx,test in [("",x,fx),(" + usage",extended,future)]:
         components = neural("Factors",s,ctx,fact,wt,train,fs,test)
         out["Factors"+suffix] = compose(components)
@@ -275,12 +264,12 @@ def choose(folds):
 def experiment(m,a,arrays,h,year,cutoff,reference,tracking,rows,snap,players):
     s,x,_,_,_,y,pos,t,pid,_ = arrays
     truth = a.r.category_scores(y)
-    context,active = history(m,h,cutoff)
+    context = history(m,h,cutoff)
     extra,teams,caps = inputs(context,t,pid)
     reports = {k:{} for k in reference[2022]}
     for yr in TEST_YEARS:
         te = t==yr
-        proposals = challengers(m,a.r,arrays,extra,active,yr,s[te],x[te],
+        proposals = challengers(m,a.r,arrays,extra,yr,s[te],x[te],
                                 (extra[te],teams[te],caps[te]))
         for k in reports:
             baseline,tracked = reference[yr][k]
@@ -308,6 +297,6 @@ def experiment(m,a,arrays,h,year,cutoff,reference,tracking,rows,snap,players):
     live = inputs(context,np.full(len(ids),year),ids,[p["team"] for p in pool])
     fs = np.stack([snap[i][0] for i in ids])
     fx = np.stack([snap[i][1] for i in ids])
-    out = challengers(m,a.r,arrays,extra,active,year,fs,fx,live)
+    out = challengers(m,a.r,arrays,extra,year,fs,fx,live)
     return summary,{p["id"]:out[selected[p["position"]]][i] for i,p in enumerate(rows)
                     if selected[p["position"]]!="Baseline"}
