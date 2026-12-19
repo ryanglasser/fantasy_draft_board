@@ -58,7 +58,7 @@ def decision(folds):
                 and (errors[:,2,0] < errors[:,0,0]).sum() >= 3)
 
 
-def evaluate(m, a, arrays, table, fit_fold, select, positions):
+def evaluate(m, a, arrays, table, fit_fold, select, positions, reference=None):
     s,x,s0,x0,b,y,pos,t,pid,_ = arrays
     extra = features(table,t,pid)
     truth = a.r.category_scores(y)
@@ -72,6 +72,8 @@ def evaluate(m, a, arrays, table, fit_fold, select, positions):
         target = (s[te],x[te],s0[te],x0[te],b[te])
         valid,test,_ = fit_fold(arrays, year-1, target)
         trial = candidate(a,arrays,year-1,s[te],x[te],extra,extra[te])
+        if reference is not None:
+            reference[year] = {}
         for k in positions:
             vi,ti = pos[va]==k,pos[te]==k
             vv = {label:v[vi] for label,v in valid.items()}
@@ -81,6 +83,8 @@ def evaluate(m, a, arrays, table, fit_fold, select, positions):
             # the very same blend trained without tracking and QBR inputs.
             control = .75*baseline + .25*tt["enhanced"]
             proposed = .75*baseline + .25*trial[ti]
+            if reference is not None:
+                reference[year][k] = (baseline,proposed)
             top = a.common_indices(baseline,k)
             def score(pred):
                 error = np.abs(a.scoring(pred)-truth[te][ti])
@@ -104,7 +108,7 @@ def candidate(a,arrays,valyr,fs,fx,extra,fextra):
     return a.infer(net,sc,sf,np.column_stack([xf,fextra]))
 
 
-def upgrade(m,a,arrays,year,cutoff,ids,fp,fs,fx,fit_fold,select,positions):
+def upgrade(m,a,arrays,year,cutoff,ids,fp,fs,fx,fit_fold,select,positions,reference=None):
     table = tracking(m,cutoff)
     t,pid = arrays[7:9]
     extra = features(table,t,pid)
@@ -114,7 +118,7 @@ def upgrade(m,a,arrays,year,cutoff,ids,fp,fs,fx,fit_fold,select,positions):
         values = current if yr==year else extra[t==yr]
         if (np.isfinite(values[:,:10]).sum(axis=0)<5).any():
             raise ValueError("Insufficient tracking or QBR coverage for "+str(yr))
-    folds = evaluate(m,a,arrays,table,fit_fold,select,positions)
+    folds = evaluate(m,a,arrays,table,fit_fold,select,positions,reference)
     use = [k for k in positions if decision(folds[k])]
     report = {"folds":folds,"enabled":use,"order":["current","control","tracking"],
               "errors":["six-format MAE","top custom PPR MAE"]}
