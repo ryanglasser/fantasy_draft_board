@@ -233,7 +233,11 @@ def run(year):
 # Integration smoke tests exercise the underlying modules and verify selection,
 # custom scoring conversion and bye-week handling with small deterministic examples.
 def self_test():
+    import unittest
     m.self_test();a.self_test()
+    tests = unittest.defaultTestLoader.loadTestsFromNames(["test_opportunity","test_free_data"])
+    if not unittest.TextTestRunner().run(tests).wasSuccessful():
+        raise AssertionError("Forecast input checks failed")
     v=np.array([[12.,2.,200.,1.],[8.,1.,100.,.5]],dtype=np.float32)
     vv={l:v.copy() for l in ("existing_gru","historical",*a.SPECS)}
     pred,info=select_position(vv,vv,a.scoring(v),v,"QB")
